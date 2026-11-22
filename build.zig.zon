@@ -1,0 +1,21 @@
+.{
+    .name = .sqlite,
+    .version = "0.0.0",
+    .fingerprint = 0xb8bb8682d25dc83e, // Changing this has security and trust implications.
+    .dependencies = .{
+        .sqlite = .{
+            .url = "git+https://github.com/gro-a-tog/sqlite#ec6058f53b47ff705a6a1f6a64a5da91e607065f",
+            .hash = "sqlite-3.54.1-jkLpo-dwnQBh0X4ZvI15Fwbkf1Qdo1stGyw7Q_UhCzu7",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "examples",
+        "test",
+        "lint",
+        "LICENSE",
+        "README.md",
+    },
+}

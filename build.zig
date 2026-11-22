@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+const std = @import("std");
+
+/// The compile-time options that choose what SQLite does. README.md says
+/// why each one is here.
+const library_options = [_][]const u8{
+    // Several threads may use SQLite, and a connection has a mutex unless it
+    // opens without one. This is SQLite's default, stated.
+    "-DSQLITE_THREADSAFE=1",
+    // A double-quoted word is an identifier and never a string.
+    "-DSQLITE_DQS=0",
+    // Foreign keys are enforced without PRAGMA foreign_keys.
+    "-DSQLITE_DEFAULT_FOREIGN_KEYS=1",
+    // SQLite never loads a shared library.
+    "-DSQLITE_OMIT_LOAD_EXTENSION=1",
+    // Neither the deprecated functions nor the deprecated pragmas exist.
+    "-DSQLITE_OMIT_DEPRECATED=1",
+    // Connections cannot share a page cache, which SQLite discourages.
+    "-DSQLITE_OMIT_SHARED_CACHE=1",
+};
+
+/// What SQLite's own configure finds on Linux with a current C library and
+/// writes to its `sqlite_cfg.h`: the checks of `sqlite-check-common-system-deps`
+/// in `autosetup/sqlite-config.tcl` of the release's autoconf archive.
+const linux_options = [_][]const u8{
+    "-DHAVE_STDINT_H=1",
+    "-DHAVE_INTTYPES_H=1",
+    "-DHAVE_MALLOC_H=1",
+    "-DHAVE_GMTIME_R=1",
+    "-DHAVE_ISNAN=1",
+    "-DHAVE_LOCALTIME_R=1",
+    "-DHAVE_USLEEP=1",
+    "-DHAVE_UTIME=1",
+    "-DHAVE_PREAD=1",
+    "-DHAVE_PREAD64=1",
+    "-DHAVE_PWRITE=1",
+    "-DHAVE_PWRITE64=1",
+    "-DHAVE_FDATASYNC=1",
+    "-DHAVE_NANOSLEEP=1",
+};
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    const upstream = b.dependency("sqlite", .{});
+
+    // SQLite itself, compiled from the pinned commit of the copy.
+    var flags: std.ArrayList([]const u8) = .empty;
+    flags.appendSlice(b.allocator, &library_options) catch @panic("OOM");
+    if (target.result.os.tag == .linux) flags.appendSlice(b.allocator, &linux_options) catch @panic("OOM");
+    const lib_mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    lib_mod.addCSourceFile(.{ .file = upstream.path("sqlite3.c"), .flags = flags.items });
+    lib_mod.addIncludePath(upstream.path(""));
+    const lib = b.addLibrary(.{
+        .name = "sqlite3",
+        .root_module = lib_mod,
+        .linkage = .static,
+    });
+    lib.installHeader(upstream.path("sqlite3.h"), "sqlite3.h");
+    b.installArtifact(lib);
+
+    // The raw layer: sqlite3.h translated to Zig.
+    const translate = b.addTranslateC(.{
+        .root_source_file = upstream.path("sqlite3.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const c_mod = translate.createModule();
+
+    // The Zig layer, which is what callers import.
+    const sqlite_mod = b.addModule("sqlite", .{
+        .root_source_file = b.path("src/sqlite.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "c", .module = c_mod }},
+    });
+    sqlite_mod.linkLibrary(lib);
+
+    const test_step = b.step("test", "Run tests");
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = sqlite_mod })).step);
+
+    // The account of sqlite3.h, checked against the header of the pinned commit.
+    const upstream_mod = b.createModule(.{
+        .root_source_file = b.path("src/upstream.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "sqlite", .module = sqlite_mod }},
+    });
+    upstream_mod.addAnonymousImport("sqlite3.h", .{ .root_source_file = upstream.path("sqlite3.h") });
+    // The test reads the symbols the library defines from its archive.
+    const upstream_options = b.addOptions();
+    upstream_options.addOptionPath("library", lib.getEmittedBin());
+    upstream_mod.addOptions("build_options", upstream_options);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{
+        .name = "upstream",
+        .root_module = upstream_mod,
+    })).step);
+
+    // Mistakes that must not compile. Each file has to fail with an error
+    // line that ends with the given text.
+    const compile_errors = [_]struct { file: []const u8, message: []const u8 }{
+        .{ .file = "bind_unsigned_64", .message = "Statement.bind cannot bind a u64, which may not fit an i64; cast it to i64 first" },
+        .{ .file = "bind_pointer", .message = "Statement.bind cannot bind a *const i64" },
+        .{ .file = "bind_all_not_tuple", .message = "Statement.bindAll takes a tuple, found comptime_int" },
+        .{ .file = "get_column_mutable_text", .message = "Statement.getColumn cannot read a []u8" },
+        .{ .file = "get_row_not_struct", .message = "Statement.getRow reads a row into a struct, found i64" },
+        .{ .file = "busy_handler_wrong_return", .message = "found fn (u32) bool" },
+        .{ .file = "busy_handler_data_by_value", .message = "must be a pointer to one item, found u32" },
+    };
+    for (compile_errors) |case| {
+        const object = b.addObject(.{
+            .name = case.file,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(b.fmt("test/compile_errors/{s}.zig", .{case.file})),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "sqlite", .module = sqlite_mod }},
+            }),
+        });
+        object.expect_errors = .{ .contains = case.message };
+        test_step.dependOn(&object.step);
+    }
+
+    // The examples: each is built, gets a step that runs it, and is checked
+    // for using nothing but the Zig layer.
+    const examples = exampleNames(b);
+    const examples_options = b.addOptions();
+    examples_options.addOption([]const []const u8, "examples", examples);
+    const examples_check_mod = b.createModule(.{
+        .root_source_file = b.path("test/examples.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    examples_check_mod.addOptions("build_options", examples_options);
+    for (examples) |file| {
+        const source = b.path(b.pathJoin(&.{ "examples", file }));
+        examples_check_mod.addAnonymousImport(file, .{ .root_source_file = source });
+
+        const name = std.Io.Dir.path.stem(file);
+        const exe = b.addExecutable(.{
+            .name = name,
+            .root_module = b.createModule(.{
+                .root_source_file = source,
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "sqlite", .module = sqlite_mod }},
+            }),
+        });
+        test_step.dependOn(&exe.step);
+
+        const run = b.addRunArtifact(exe);
+        run.addPassthruArgs();
+        b.step(b.fmt("example-{s}", .{name}), b.fmt("Run examples/{s}", .{file})).dependOn(&run.step);
+    }
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{
+        .name = "examples",
+        .root_module = examples_check_mod,
+    })).step);
+
+    // The linter is a package of its own, in lint/, and runs as a child build.
+    // This build never compiles zlinter's build script, so a zlinter that lags
+    // a newer Zig fails this step and leaves building and testing alone.
+    const lint = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "lint", "--" });
+    lint.setCwd(b.path("lint"));
+    lint.addPassthruArgs();
+    lint.has_side_effects = true;
+    const lint_step = b.step("lint", "Check the code against the conventions std follows");
+    lint_step.dependOn(&lint.step);
+}
+
+/// The files under `examples/`, sorted.
+fn exampleNames(b: *std.Build) []const []const u8 {
+    const graph = b.graph;
+    const io = graph.io;
+    b.dependOnDirectoryContents(b.path("examples"));
+    var dir = b.root.openDir(io, "examples", .{ .iterate = true }) catch |err|
+        std.debug.panic("cannot open the examples directory: {t}", .{err});
+    defer dir.close(io);
+
+    var names: std.ArrayList([]const u8) = .empty;
+    var entries = dir.iterate();
+    while (entries.next(io) catch |err| std.debug.panic("cannot list the examples directory: {t}", .{err})) |entry| {
+        // Every file is an example, so that none escapes the check.
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".zig")) {
+            std.debug.panic("examples/{s} is not a Zig file. The directory holds one .zig file per example.", .{entry.name});
+        }
+        names.append(graph.arena, graph.dupeString(entry.name)) catch @panic("OOM");
+    }
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn lessThan(_: void, a: []const u8, b_name: []const u8) bool {
+            return std.mem.lessThan(u8, a, b_name);
+        }
+    }.lessThan);
+    return names.items;
+}
