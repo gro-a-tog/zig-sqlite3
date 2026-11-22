@@ -94,10 +94,8 @@ another. An approved one is hosted on `github.com` first, and
 `build.zig.zon` points at it by commit. The forge is Forgejo, so use `tea`
 where a workflow says `gh`.
 
-This repository also holds the branch `zig-master`, an older fork of
-vrischmann's zig-sqlite that another project pins. Leave that branch alone.
-The bindings are on `master`. Programs pin commits of `master`, so never
-rewrite it or force a push to it.
+Programs pin commits of `master`, so never rewrite it or force a push to
+it.
 
 ## License
 

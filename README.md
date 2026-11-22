@@ -1,4 +1,4 @@
-# zig-sqlite
+# zig-sqlite3
 
 Zig bindings for [SQLite](https://sqlite.org/), the embedded SQL database
 engine.
@@ -40,11 +40,6 @@ pub fn main() !void {
 Licensed under the GNU General Public License, version 3 or later. See
 [LICENSE](LICENSE). SQLite itself is in the public domain.
 
-This repository also holds an older fork of another binding library,
-vrischmann's zig-sqlite, on its branch `zig-master`, which another project
-pins. These bindings live on the branch `master` and share no history with
-that fork.
-
 ## Depend on it
 
 You need Zig master. The project follows Zig master and does not pin a Zig
@@ -52,7 +47,7 @@ version. SQLite needs nothing but the C library.
 
 Add the package, pinned to a commit:
 
-    zig fetch --save=sqlite git+https://github.com/gro-a-tog/zig-sqlite#<commit>
+    zig fetch --save=sqlite git+https://github.com/gro-a-tog/zig-sqlite3#<commit>
 
 Then import its module in `build.zig`:
 
