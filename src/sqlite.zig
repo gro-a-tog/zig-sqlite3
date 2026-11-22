@@ -48,7 +48,7 @@ pub const source_id: [:0]const u8 = c.SQLITE_SOURCE_ID;
 /// Every failure SQLite reports through a primary result code. The extended
 /// code and SQLite's message are in `Diagnostics`.
 pub const Error = error{
-    /// `SQLITE_ERROR`, which SQLite calls an SQL logic error: the SQL does
+    /// `SQLITE_ERROR`, which SQLite calls an SQL logic error. The SQL does
     /// not parse, names a table or column that does not exist, or failed
     /// while it ran.
     SqlLogic,

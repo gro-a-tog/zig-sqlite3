@@ -10,8 +10,9 @@
 //! The connection keeps one error message, the latest, so a thread that
 //! shares a connection can read another thread's message in its
 //! diagnostics. A connection opened with `.threading = .multi_thread` has
-//! no mutex: one thread at a time may use it and its statements. Several
-//! threads that each open their own connection to one file need neither.
+//! no mutex, so one thread at a time may use it and its statements.
+//! Several threads that each open their own connection to one file need
+//! neither.
 
 const Database = @This();
 
@@ -80,7 +81,8 @@ pub const OpenFlags = bitpack struct(u32) {
     /// Whether the connection has a mutex. `SQLITE_OPEN_NOMUTEX` and
     /// `SQLITE_OPEN_FULLMUTEX`, shifted to bit 0.
     pub const Threading = enum(u2) {
-        /// The threading mode SQLite was compiled with: serialized here.
+        /// The threading mode SQLite was compiled with, which is serialized
+        /// here.
         default = 0,
         /// `SQLITE_OPEN_NOMUTEX`: no mutex. One thread at a time may use
         /// the connection.
@@ -92,7 +94,7 @@ pub const OpenFlags = bitpack struct(u32) {
     /// Whether the connection shares its page cache. `SQLITE_OPEN_SHAREDCACHE`
     /// and `SQLITE_OPEN_PRIVATECACHE`, shifted to bit 0.
     pub const Cache = enum(u2) {
-        /// What `sqlite3_enable_shared_cache` chose: private here.
+        /// What `sqlite3_enable_shared_cache` chose, which is private here.
         default = 0,
         /// `SQLITE_OPEN_SHAREDCACHE`, which these bindings compile out.
         shared = 1,

@@ -355,7 +355,7 @@ pub fn getSql(statement: Statement) [:0]const u8 {
 /// memory from `allocator` that the caller frees. Wraps
 /// `sqlite3_expanded_sql`, and frees what SQLite allocated.
 ///
-/// The text holds the values, which may be secret: keep it out of logs
+/// The text holds the values, which may be secret, so keep it out of logs
 /// that others read.
 pub fn expandSqlAlloc(statement: Statement, allocator: std.mem.Allocator) error{OutOfMemory}![:0]u8 {
     const expanded = c.sqlite3_expanded_sql(statement.handle);

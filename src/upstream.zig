@@ -1408,8 +1408,8 @@ fn librarySymbol(declaration: header.Declaration) ?[]const u8 {
 }
 
 /// The global symbols the static library defines, read from the symbol
-/// table of its archive: the GNU member named "/", which holds a count, an
-/// offset for each symbol and then the names.
+/// table of its archive. That table is the GNU member named "/", which
+/// holds a count, an offset for each symbol and then the names.
 fn definedSymbols(arena: std.mem.Allocator, path: []const u8) ![]const []const u8 {
     const io = testing.io;
     var file = try std.Io.Dir.cwd().openFile(io, path, .{});
