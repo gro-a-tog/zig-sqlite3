@@ -193,6 +193,12 @@ pub fn Statement(comptime source: []const u8) type {
         /// Like `readOne`, but copies the text and blobs of the row into
         /// memory from `allocator`, and resets the statement before it
         /// returns. The caller frees the copies.
+        ///
+        /// A `[]u8` field takes a copy of text or of a blob that the caller
+        /// may change. Read a secret, such as a private key, into one, and
+        /// wipe it with `std.crypto.secureZero` before freeing it. When the
+        /// read fails partway through the row, it wipes the copies it made
+        /// in `[]u8` fields that way before it frees them.
         pub fn readOneAlloc(
             self: Self,
             comptime T: type,
@@ -211,7 +217,9 @@ pub fn Statement(comptime source: []const u8) type {
         /// every row it returns as a `T`, as `readOne` reads the first. The
         /// slice of rows and the text and blobs in them are copies in memory
         /// from `allocator`, which the caller frees. An arena frees them
-        /// together.
+        /// together. A `[]u8` field is a copy the caller may wipe, as in
+        /// `readOneAlloc`, and a failure wipes such copies in every row read
+        /// so far before it frees them.
         pub fn readAllAlloc(
             self: Self,
             comptime T: type,
@@ -331,6 +339,8 @@ pub fn Iterator(comptime T: type) type {
 
         /// The next row, or null after the last, with its text and blobs
         /// copied into memory from `allocator`. The caller frees the copies.
+        /// A `[]u8` field is a copy the caller may wipe, as in
+        /// `Statement.readOneAlloc`.
         pub fn nextAlloc(it: *Self, allocator: Allocator, diagnostics: ?*Diagnostics) ReadError!?T {
             comptime checkRow(T, .copy);
             if (!try it.step(diagnostics)) return null;
@@ -430,7 +440,9 @@ fn readRowAlloc(comptime T: type, statement: sqlite.Statement, allocator: Alloca
 }
 
 /// The column at `index` as a `T`, as `Statement.getColumn` reads it, with
-/// text and blobs copied into memory from `allocator`.
+/// text and blobs copied into memory from `allocator`. A `[]u8` takes the
+/// bytes of a blob too, so that a secret stored as a blob comes back as a
+/// copy the caller may wipe.
 fn readColumnAlloc(comptime T: type, statement: sqlite.Statement, index: usize, allocator: Allocator) ColumnError!T {
     switch (@typeInfo(T)) {
         .optional => |optional| {
@@ -438,8 +450,11 @@ fn readColumnAlloc(comptime T: type, statement: sqlite.Statement, index: usize, 
             return try readColumnAlloc(optional.child, statement, index, allocator);
         },
         .pointer => |pointer| {
-            if (pointer.sentinel() == null) return allocator.dupe(u8, try statement.getColumn([]const u8, index));
-            return allocator.dupeSentinel(u8, try statement.getColumn([:0]const u8, index), 0);
+            if (pointer.sentinel() != null) return allocator.dupeSentinel(u8, try statement.getColumn([:0]const u8, index), 0);
+            if (!pointer.attrs.@"const" and statement.getColumnType(index) == .blob) {
+                return allocator.dupe(u8, (try statement.getColumn(sqlite.Blob, index)).bytes);
+            }
+            return allocator.dupe(u8, try statement.getColumn([]const u8, index));
         },
         .@"struct" => if (T == sqlite.Blob) {
             const blob = try statement.getColumn(sqlite.Blob, index);
@@ -450,7 +465,8 @@ fn readColumnAlloc(comptime T: type, statement: sqlite.Statement, index: usize, 
     return statement.getColumn(T, index);
 }
 
-/// Frees the text and blobs of `row`, which a read with an allocator made.
+/// Frees the text and blobs of `row`, which a read with an allocator made
+/// and has not handed over because it failed. It wipes a `[]u8` copy first.
 fn freeRow(comptime T: type, allocator: Allocator, row: T) void {
     if (comptime !isRow(T)) return freeValue(T, allocator, row);
     freeFields(T, allocator, row, @typeInfo(T).@"struct".field_names.len);
@@ -464,10 +480,17 @@ fn freeFields(comptime T: type, allocator: Allocator, row: T, comptime count: us
     }
 }
 
+/// Frees `value`, a copy that a failed read made. A copy the caller could
+/// have changed may hold a secret, so it is wiped with
+/// `std.crypto.secureZero` first. `Allocator.free` does not wipe, because
+/// the bytes it fills with in safe builds may be left out in ReleaseFast.
 fn freeValue(comptime T: type, allocator: Allocator, value: T) void {
     switch (@typeInfo(T)) {
         .optional => |optional| if (value) |present| freeValue(optional.child, allocator, present),
-        .pointer => allocator.free(value),
+        .pointer => |pointer| {
+            if (!pointer.attrs.@"const") std.crypto.secureZero(u8, value);
+            allocator.free(value);
+        },
         .@"struct" => if (T == sqlite.Blob) allocator.free(value.bytes),
         else => {},
     }
@@ -1090,6 +1113,92 @@ test "Statement.readAllAlloc" {
     try testing.expectError(error.Overflow, ids.readAllAlloc(struct { body: []const u8, id: u8 }, gpa, .{}, &diagnostics));
     try testing.expectEqualStrings("column 1 cannot be read into the field id, a u8, because its integer does not fit", diagnostics.message);
     try testing.expect(!ids.statement.isBusy());
+}
+
+test "a []u8 field copies text or a blob for the caller to wipe" {
+    const db = try openNotes();
+    defer db.close();
+    var diagnostics: Diagnostics = .{};
+    defer diagnostics.deinit();
+    const gpa = testing.allocator;
+
+    const select: Statement("SELECT data, body FROM note WHERE id = ?{i64}") = try .prepare(db, .{}, &diagnostics);
+    defer select.finalize();
+    const row = (try select.readOneAlloc(struct { data: []u8, body: []u8 }, gpa, .{1}, &diagnostics)).?;
+    defer gpa.free(row.body);
+    defer gpa.free(row.data);
+    try testing.expectEqualSlices(u8, "\x00\xff", row.data);
+    try testing.expectEqualStrings("Buy milk", row.body);
+    std.crypto.secureZero(u8, row.data);
+    try testing.expectEqualSlices(u8, "\x00\x00", row.data);
+
+    // readAllAlloc and nextAlloc copy a blob the same way, and an empty blob
+    // is an empty copy.
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const data: Statement("SELECT data FROM note ORDER BY id") = try .prepare(db, .{}, &diagnostics);
+    defer data.finalize();
+    const all = try data.readAllAlloc(?[]u8, arena, .{}, &diagnostics);
+    try testing.expectEqual(@as(usize, 3), all.len);
+    try testing.expectEqualSlices(u8, "\x00\xff", all[0].?);
+    try testing.expectEqual(@as(?[]u8, null), all[1]);
+    try testing.expectEqualSlices(u8, "", all[2].?);
+    var rows = try data.iterate(?[]u8, .{});
+    try testing.expectEqualSlices(u8, "\x00\xff", (try rows.nextAlloc(arena, &diagnostics)).?.?);
+
+    // A []u8 takes no other datatype.
+    const id: Statement("SELECT id FROM note WHERE id = 1") = try .prepare(db, .{}, &diagnostics);
+    defer id.finalize();
+    try testing.expectError(error.TypeMismatch, id.readOneAlloc([]u8, gpa, .{}, &diagnostics));
+}
+
+test "a read that fails wipes the copies it made in []u8 fields" {
+    // The copies come from a fixed buffer, which the test searches for the
+    // keys after each failed read. In Debug and ReleaseSafe, Allocator.free
+    // fills a freed block with 0xaa itself, so only a ReleaseFast run shows
+    // that the read wiped its copies.
+    const db: Database = try .open(":memory:", .{}, null);
+    defer db.close();
+    try db.exec(
+        \\CREATE TABLE secret (key BLOB NOT NULL, n INTEGER NOT NULL);
+        \\INSERT INTO secret VALUES (CAST('first secret key' AS BLOB), 1), (CAST('other secret key' AS BLOB), 300);
+    , null);
+    var diagnostics: Diagnostics = .{};
+    defer diagnostics.deinit();
+    const Key = struct { key: []u8, n: u8 };
+    var buffer: [1024]u8 = @splat(0);
+    var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
+
+    // A copy that a read hands over stays in the buffer until the caller
+    // wipes it, so the search finds a key that is there.
+    const one: Statement("SELECT key, n FROM secret WHERE n = ?{i64}") = try .prepare(db, .{}, &diagnostics);
+    defer one.finalize();
+    const first = (try one.readOneAlloc(Key, fixed.allocator(), .{1}, &diagnostics)).?;
+    try testing.expect(std.mem.find(u8, &buffer, "first secret key") != null);
+    std.crypto.secureZero(u8, first.key);
+    try testing.expect(std.mem.find(u8, &buffer, "first secret key") == null);
+
+    // The key of the row whose n does not fit a u8 is copied, then wiped.
+    fixed.reset();
+    try testing.expectError(error.Overflow, one.readOneAlloc(Key, fixed.allocator(), .{300}, &diagnostics));
+    try testing.expect(std.mem.find(u8, &buffer, "other secret key") == null);
+
+    // readAllAlloc wipes the rows it read before the one that failed.
+    fixed.reset();
+    const all: Statement("SELECT key, n FROM secret ORDER BY n") = try .prepare(db, .{}, &diagnostics);
+    defer all.finalize();
+    try testing.expectError(error.Overflow, all.readAllAlloc(Key, fixed.allocator(), .{}, &diagnostics));
+    try testing.expect(std.mem.find(u8, &buffer, "first secret key") == null);
+    try testing.expect(std.mem.find(u8, &buffer, "other secret key") == null);
+
+    // nextAlloc wipes the copies of the row that failed.
+    fixed.reset();
+    var rows = try all.iterate(Key, .{});
+    const kept = (try rows.nextAlloc(fixed.allocator(), &diagnostics)).?;
+    std.crypto.secureZero(u8, kept.key);
+    try testing.expectError(error.Overflow, rows.nextAlloc(fixed.allocator(), &diagnostics));
+    try testing.expect(std.mem.find(u8, &buffer, "other secret key") == null);
 }
 
 test Iterator {

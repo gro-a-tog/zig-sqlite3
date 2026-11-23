@@ -255,6 +255,7 @@ file before changing the code that follows it.
 | A call that runs a statement and reads its rows starts with `read`, says `One` or `All` for how many rows, and ends in `Alloc` when it copies them. The call that returns an iterator is `iterate`. | `std/Io/Dir.zig`, `readFile`, `readFileAlloc` and `iterate`, and `std/Io.zig`, `Queue.getOne` and `Queue.putAll` |
 | An iterator's `next` returns an error union of an optional, and null again after the last item. Its twin that copies is `nextAlloc`. | `std/Io/Dir.zig`, `Iterator.next`, and `std/json/Scanner.zig`, `nextAlloc` |
 | Values read into Zig types with an allocator are the caller's to free, all at once with an arena. | `std/json/static.zig`, `parseFromSliceLeaky`, and `std/zon/parse.zig`, `fromSlice` |
+| A copy that may hold a secret is memory the caller owns and wipes with `std.crypto.secureZero`, and a read that fails overwrites what it already copied. | `std/crypto.zig`, `secureZero`, and `std/crypto/aes_gcm.zig`, `decrypt` |
 
 ## Checked statements
 
@@ -321,6 +322,15 @@ diagnostics name the column and the field.
 The copies belong to the caller. An arena frees them together, as std's own
 functions that read into Zig types expect. A call that fails frees the copies
 it made.
+
+A `[]u8` field takes a copy of text or of a blob, which the caller may
+change. Read a secret, such as a private key, into a `[]u8` field, and wipe
+it with `std.crypto.secureZero` before freeing it. A call that fails wipes
+the copies it made in `[]u8` fields the same way before it frees them.
+`Allocator.free` alone does not wipe, because the bytes it writes over a
+block in safe builds may be left out of a ReleaseFast build. A `[]const u8`
+or `sqlite.Blob` copy is freed without a wipe, and the copy of a value that
+SQLite itself keeps is SQLite's to manage.
 
 `zig build measure-query -Doptimize=ReleaseFast` times inserts, a scan and
 lookups by key both ways. The statements of `sqlite.query` and the bind and
