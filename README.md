@@ -276,6 +276,13 @@ example when the text leaves a quote open. `prepare` then asks SQLite for the nu
 and the names of the parameters, and fails with `error.Misuse` when they
 differ from the compiler's.
 
+Text with more than one statement does not compile, because a statement of
+`sqlite.query` compiles one. Whitespace, comments and semicolons may follow
+it, as `Database.prepare` allows. The compiler finds where a statement ends
+the way `sqlite3_incomplete` in SQLite's `complete.c` does, so a semicolon
+in the body of a trigger, between `CREATE TRIGGER` and its `END`, ends no
+statement.
+
 Every run binds a value to each parameter.
 
 - A tuple binds by position. Its first value goes to the parameter that
@@ -463,8 +470,8 @@ timeout, because waiting there could deadlock.
   a `u64`, a struct field that names no parameter, a field that no column
   can be read into, text the caller may change without an allocator, a
   numbered parameter that skips a number, a quote left open, a value of
-  another enum for a marker that names an enum, and an enum literal for
-  one.
+  another enum for a marker that names an enum, an enum literal for one,
+  and SQL text that holds two statements.
 - The check on `examples/`, in `test/examples.zig`, and the build of each
   example and of `test/measure_query.zig`.
 

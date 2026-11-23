@@ -123,6 +123,7 @@ pub fn build(b: *std.Build) void {
         .{ .file = "query_unclosed_quote", .message = "'SELECT body FROM note WHERE body = 'it''s' opens a ' without closing it" },
         .{ .file = "query_enum_marker_wrong_enum", .message = "expected an exhaustive enum named Direction for parameter 1 of 'UPDATE note SET direction = ?{Direction}', found query_enum_marker_wrong_enum.Color" },
         .{ .file = "query_enum_marker_literal", .message = "expected an exhaustive enum named Direction for parameter 1 of 'UPDATE note SET direction = ?{Direction}', found @EnumLiteral()" },
+        .{ .file = "query_two_statements", .message = "'UPDATE note SET body = ?{text}; DELETE FROM note' holds more than one statement, and a query.Statement compiles one; make one for each" },
     };
     for (compile_errors) |case| {
         const object = b.addObject(.{

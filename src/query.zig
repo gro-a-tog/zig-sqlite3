@@ -134,7 +134,7 @@ fn EnumName(comptime len: usize, comptime name: [len]u8) type {
 ///
 /// The compiler reads the text as SQLite's tokenizer does, so it passes over
 /// strings, quoted names and comments. `prepare` checks that SQLite found the
-/// same parameters.
+/// same parameters. Text with more than one statement does not compile.
 pub fn Statement(comptime source: []const u8) type {
     return struct {
         const Self = @This();
@@ -715,10 +715,11 @@ const max_parameter_number = 32766;
 /// Reads `source` the way SQLite's tokenizer does, finds its parameters, and
 /// takes the braces of the typed markers out of it. SQLite's tokenizer is
 /// `sqlite3GetToken` in `tokenize.c`, and the numbering of parameters is
-/// `sqlite3ExprAssignVarNumber` in `expr.c`.
+/// `sqlite3ExprAssignVarNumber` in `expr.c`. The text that is left must
+/// hold one statement.
 fn parse(comptime source: []const u8) Parsed {
     comptime {
-        @setEvalBranchQuota(2000 + 200 * source.len);
+        @setEvalBranchQuota(2000 + 400 * source.len);
         var sql: []const u8 = "";
         // `source[copied..]` has not been added to `sql` yet.
         var copied = 0;
@@ -785,6 +786,7 @@ fn parse(comptime source: []const u8) Parsed {
             }
         }
         sql = sql ++ source[copied..];
+        checkOneStatement(sql, source);
 
         for (is_taken[0..count], 1..) |is_number_taken, number| {
             if (!is_number_taken) {
@@ -929,6 +931,106 @@ fn isNamePath(comptime name: []const u8) bool {
     return true;
 }
 
+/// Fails to compile unless `sql` holds one statement. Whitespace, comments
+/// and semicolons may follow it, as `Database.prepare` allows. It finds the
+/// ends of statements the way `sqlite3_incomplete` in SQLite's `complete.c`
+/// does, so a `;` inside the body of a trigger, between `CREATE TRIGGER` and
+/// its `END`, ends no statement.
+fn checkOneStatement(comptime sql: []const u8, comptime source: []const u8) void {
+    comptime {
+        var place: Place = .nothing;
+        var has_statement = false;
+        var i = 0;
+        while (i < sql.len) {
+            const token, const end = readToken(sql, i);
+            if ((place == .nothing or place == .start) and token != .semicolon and token != .space) {
+                if (has_statement) {
+                    @compileError("'" ++ source ++ "' holds more than one statement, and a query.Statement compiles one; make one for each");
+                }
+                has_statement = true;
+            }
+            place = transitions[@backingInt(place)][@backingInt(token)];
+            i = end;
+        }
+    }
+}
+
+/// What `checkOneStatement` reads a token as. These are the tokens of
+/// `sqlite3_incomplete`, in its order.
+const Token = enum { semicolon, space, other, explain, create, temp, trigger, end };
+
+/// Where `checkOneStatement` is in the SQL text. These are the states of
+/// `sqlite3_incomplete`, in its order.
+const Place = enum {
+    /// Before anything but whitespace.
+    nothing,
+    /// At the start of a statement, after the `;` of the one before.
+    start,
+    /// In a statement that ends at the next `;`.
+    normal,
+    /// After `EXPLAIN` at the start of a statement.
+    explain,
+    /// After `CREATE`, and after `TEMP` or `TEMPORARY` following it.
+    create,
+    /// In the body of a trigger, which ends at `;`, `END` and `;`.
+    trigger,
+    /// After a `;` in the body of a trigger.
+    semicolon,
+    /// After `;` and `END` in the body of a trigger.
+    end,
+};
+
+/// The place that follows each place on each token, the table of
+/// `sqlite3_incomplete`, one row for each place.
+const transitions = [_][8]Place{
+    .{ .start, .nothing, .normal, .explain, .create, .normal, .normal, .normal },
+    .{ .start, .start, .normal, .explain, .create, .normal, .normal, .normal },
+    .{ .start, .normal, .normal, .normal, .normal, .normal, .normal, .normal },
+    .{ .start, .explain, .explain, .normal, .create, .normal, .normal, .normal },
+    .{ .start, .create, .normal, .normal, .normal, .create, .trigger, .normal },
+    .{ .semicolon, .trigger, .trigger, .trigger, .trigger, .trigger, .trigger, .trigger },
+    .{ .semicolon, .semicolon, .trigger, .trigger, .trigger, .trigger, .trigger, .end },
+    .{ .start, .end, .trigger, .trigger, .trigger, .trigger, .trigger, .trigger },
+};
+
+/// The token that starts at `start` in `sql`, and where it ends.
+fn readToken(comptime sql: []const u8, comptime start: usize) struct { Token, usize } {
+    comptime {
+        const byte = sql[start];
+        switch (byte) {
+            ';' => return .{ .semicolon, start + 1 },
+            ' ', '\t', '\n', '\r', 0x0c => return .{ .space, start + 1 },
+            '\'', '"', '`' => return .{ .other, skipQuoted(sql, start, byte) },
+            '[' => return .{ .other, skipQuoted(sql, start, ']') },
+            '-' => if (std.mem.startsWith(u8, sql[start..], "--")) return .{ .space, skipLine(sql, start) },
+            '/' => if (std.mem.startsWith(u8, sql[start..], "/*")) return .{ .space, skipComment(sql, start) },
+            else => if (isNameByte(byte)) {
+                var end = start + 1;
+                while (end < sql.len and isNameByte(sql[end])) end += 1;
+                return .{ keywordOf(sql[start..end]), end };
+            },
+        }
+        return .{ .other, start + 1 };
+    }
+}
+
+/// The token that the name `word` is: a keyword that matters for the end of
+/// a trigger, or any other name.
+fn keywordOf(comptime word: []const u8) Token {
+    const keywords = [_]struct { []const u8, Token }{
+        .{ "explain", .explain },
+        .{ "create", .create },
+        .{ "temp", .temp },
+        .{ "temporary", .temp },
+        .{ "trigger", .trigger },
+        .{ "end", .end },
+    };
+    for (keywords) |keyword| {
+        if (std.ascii.eqlIgnoreCase(word, keyword[0])) return keyword[1];
+    }
+    return .other;
+}
+
 /// Where the quoted string, name or blob that starts at `start` ends. Two
 /// quotes in a row stand for one, except in brackets.
 fn skipQuoted(comptime source: []const u8, comptime start: usize, comptime close: u8) usize {
@@ -1068,6 +1170,24 @@ test parse {
         .{ .value_type = NamedEnum("Direction") }, .{ .value_type = i64 },
     });
     try expectParse(db, "SELECT :d{?Store.Trust}, :d{?Store.Trust}", "SELECT :d, :d", &.{.{ .name = ":d", .value_type = ?NamedEnum("Store.Trust") }});
+
+    // One statement may end in a semicolon, whitespace and comments, and a
+    // semicolon in a string, a comment or the body of a trigger ends none.
+    try expectParse(db, "SELECT ?{i64};", "SELECT ?;", &.{.{ .value_type = i64 }});
+    try expectParse(db, "SELECT 1; -- done\n", "SELECT 1; -- done\n", &.{});
+    try expectParse(db, "SELECT 1;;", "SELECT 1;;", &.{});
+    try expectParse(db, "SELECT ';', \"a?b\" /* ; */ FROM t", "SELECT ';', \"a?b\" /* ; */ FROM t", &.{});
+    try expectParse(db,
+        \\CREATE TEMP TRIGGER mark AFTER INSERT ON note BEGIN
+        \\    UPDATE note SET weight = 1 WHERE id = new.id;
+        \\    DELETE FROM t WHERE x = new.id;
+        \\END;
+    ,
+        \\CREATE TEMP TRIGGER mark AFTER INSERT ON note BEGIN
+        \\    UPDATE note SET weight = 1 WHERE id = new.id;
+        \\    DELETE FROM t WHERE x = new.id;
+        \\END;
+    , &.{});
 }
 
 test "prepare fails when SQLite finds other parameters than the compiler" {
