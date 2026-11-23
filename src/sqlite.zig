@@ -24,6 +24,10 @@
 //! A failure is an error from `Error`. A function whose failure SQLite
 //! explains in words takes a `?*Diagnostics` last and fills it with the
 //! extended result code and SQLite's message.
+//!
+//! `query` holds statements whose SQL text the compiler reads. It calls only
+//! the declarations of this layer, checks the values of each call against the
+//! text, and reads rows into Zig types in one call.
 
 const std = @import("std");
 
@@ -33,6 +37,10 @@ pub const c = @import("c");
 pub const Database = @import("Database.zig");
 pub const Statement = @import("Statement.zig");
 pub const Diagnostics = @import("Diagnostics.zig");
+
+/// Statements whose SQL text the compiler checks, and rows read into Zig
+/// types. It wraps no C function, so `src/upstream.zig` does not list it.
+pub const query = @import("query.zig");
 
 /// The version of SQLite in `sqlite3.h`, which is the version this module
 /// compiles. `SQLITE_VERSION_NUMBER`.
