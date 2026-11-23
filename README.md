@@ -289,8 +289,13 @@ literal `3` as a floating-point number. A value whose parameter has no typed
 marker binds the way `Statement.bind` binds it. The names of the types come
 from zig-sqlite: `bool`, the integer types, `usize` and `isize`, `f16`,
 `f32` and `f64`, text as `text`, `[]const u8` or `[]u8`, `sqlite.Blob` as
-`blob`, and each of them after `?` for a value that may be NULL. A type that
-`Statement.bind` cannot bind, such as `u64` or `f128`, does not compile.
+`blob`, and each of them after `?` for a value that may be NULL.
+
+An integer type must fit `i64` and a float type must fit `f64`, because
+SQLite's integers are 64-bit signed integers and its real numbers are
+doubles. So `?{u64}` and `?{f128}` do not compile, and neither does
+`?{usize}` on a 64-bit target, where `usize` is `u64`. Name `?{i64}`
+instead and cast the value to `i64` first, or name `?{f64}` for a float.
 
 Each call below reads rows as a `T`. A struct reads the columns in order,
 one field for each, and any other type reads the only column. The types are

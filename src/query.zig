@@ -96,8 +96,12 @@ pub const Parameter = struct {
 /// `?{i64}`, `?3{text}` and `:name{?text}`. It names `bool`, an integer
 /// type, `usize`, `isize`, `f16`, `f32` or `f64`, text as `text`,
 /// `[]const u8` or `[]u8`, `sqlite.Blob` as `blob`, or one of them after `?`
-/// for a value that may be NULL. A type that `Statement.bind` cannot bind,
-/// such as `u64`, does not compile.
+/// for a value that may be NULL. An integer type must fit `i64` and a float
+/// type must fit `f64`, because SQLite's integers are 64-bit signed integers
+/// and its real numbers are doubles. So `?{u64}` and `?{f128}` do not
+/// compile, and neither does `?{usize}` on a 64-bit target, where `usize`
+/// is `u64`. Name `?{i64}` instead and cast the value to `i64` first, or
+/// name `?{f64}` for a float.
 ///
 /// The compiler reads the text as SQLite's tokenizer does, so it passes over
 /// strings, quoted names and comments. `prepare` checks that SQLite found the
