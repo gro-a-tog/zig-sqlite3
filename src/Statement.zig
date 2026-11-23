@@ -41,7 +41,8 @@ handle: *c.sqlite3_stmt,
 /// What `getColumn` and `getRow` fail with.
 pub const ColumnError = error{
     /// The column holds another datatype than the type asked for, or NULL
-    /// where the type is not optional.
+    /// where the type is not optional. For `getRow`, the row may instead
+    /// have another number of columns than the struct has fields.
     TypeMismatch,
     /// The integer does not fit the integer type asked for.
     Overflow,
@@ -332,13 +333,14 @@ pub fn getColumn(statement: Statement, comptime T: type, index: usize) ColumnErr
 
 /// The current row as a `T`, a struct whose fields read the columns in
 /// order, each the way `getColumn` reads it. Its text and blobs belong to
-/// the statement.
+/// the statement. A row with another number of columns than `T` has fields
+/// fails with `error.TypeMismatch`, in every build mode.
 pub fn getRow(statement: Statement, comptime T: type) ColumnError!T {
     const info = switch (@typeInfo(T)) {
         .@"struct" => |info| info,
         else => @compileError("Statement.getRow reads a row into a struct, found " ++ @typeName(T)),
     };
-    std.debug.assert(info.field_names.len == statement.getDataCount());
+    if (info.field_names.len != statement.getDataCount()) return error.TypeMismatch;
     var row: T = undefined;
     inline for (info.field_names, info.field_types, 0..) |name, Field, index| {
         @field(row, name) = try statement.getColumn(Field, index);
@@ -537,6 +539,9 @@ test getRow {
     try testing.expectEqual(@as(f64, 0.5), row.weight);
     try testing.expectEqual(Direction.incoming, row.direction);
     try testing.expectEqual(@as(?sqlite.Blob, null), row.data);
+    // A struct with another number of fields than the row has columns fails.
+    try testing.expectError(error.TypeMismatch, select.getRow(struct { id: i64, weight: f64 }));
+    try testing.expectError(error.TypeMismatch, select.getRow(struct { id: i64, weight: f64, direction: Direction, data: ?sqlite.Blob, extra: i64 }));
 }
 
 test "named parameters" {

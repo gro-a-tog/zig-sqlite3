@@ -215,8 +215,10 @@ These are the rules the layer follows. Keep to them when adding to it.
    `bindAll` take integers, floats, booleans, text, `sqlite.Blob`, exhaustive
    enums, optionals and `null`, and a type that does not fit does not
    compile. `getColumn` and `getRow` read the same types back and fail with
-   `error.TypeMismatch` instead of letting SQLite convert a value. A `u64`
-   does not bind, because an integer column holds an `i64`.
+   `error.TypeMismatch` instead of letting SQLite convert a value. `getRow`
+   fails the same way when the row has another number of columns than the
+   struct has fields. A `u64` does not bind, because an integer column holds
+   an `i64`.
 8. A callback is an ordinary Zig function. It takes its data as its last
    parameter with its real type, and the registering function takes a
    pointer of exactly that type. The C callback is generated at compile
@@ -317,7 +319,9 @@ statement on that row, and with it a read transaction, until the statement
 runs again or `reset` ends the run. For a row without them, `readOne` resets
 the statement before it returns, and `readOneAlloc` always does. A column
 that does not fit its field fails with the error of `getColumn`, and the
-diagnostics name the column and the field.
+diagnostics name the column and the field. A row with another number of
+columns than `T` reads fails with `error.TypeMismatch` in every build mode,
+and the diagnostics say how many columns `T` reads.
 
 The copies belong to the caller. An arena frees them together, as std's own
 functions that read into Zig types expect. A call that fails frees the copies

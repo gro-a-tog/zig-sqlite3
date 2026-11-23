@@ -65,7 +65,8 @@ const Error = sqlite.Error;
 const ColumnError = sqlite.Statement.ColumnError;
 
 /// The errors that reading a row fails with, those of `Statement.step` and
-/// of `Statement.getColumn`.
+/// of `Statement.getColumn`. A row with another number of columns than its
+/// type reads fails with `error.TypeMismatch`, in every build mode.
 pub const ReadError = Error || ColumnError;
 
 /// A parameter of a statement, as SQLite numbers and names it.
@@ -407,12 +408,11 @@ fn holdsView(comptime T: type) bool {
 /// The current row of `statement` as a `T`, with text and blobs that belong
 /// to the statement.
 fn readRow(comptime T: type, statement: sqlite.Statement, diagnostics: ?*Diagnostics) ReadError!T {
+    try checkColumnCount(T, statement, diagnostics);
     if (comptime !isRow(T)) {
-        std.debug.assert(statement.getDataCount() == 1);
         return statement.getColumn(T, 0) catch |err| return failColumn(err, 0, null, T, diagnostics);
     }
     const info = @typeInfo(T).@"struct";
-    std.debug.assert(info.field_names.len == statement.getDataCount());
     var row: T = undefined;
     inline for (info.field_names, info.field_types, 0..) |name, Field, index| {
         @field(row, name) = statement.getColumn(Field, index) catch |err| return failColumn(err, index, name, Field, diagnostics);
@@ -423,12 +423,11 @@ fn readRow(comptime T: type, statement: sqlite.Statement, diagnostics: ?*Diagnos
 /// The current row of `statement` as a `T`, with its text and blobs copied
 /// into memory from `allocator`. A failure frees the copies made so far.
 fn readRowAlloc(comptime T: type, statement: sqlite.Statement, allocator: Allocator, diagnostics: ?*Diagnostics) ReadError!T {
+    try checkColumnCount(T, statement, diagnostics);
     if (comptime !isRow(T)) {
-        std.debug.assert(statement.getDataCount() == 1);
         return readColumnAlloc(T, statement, 0, allocator) catch |err| return failColumn(err, 0, null, T, diagnostics);
     }
     const info = @typeInfo(T).@"struct";
-    std.debug.assert(info.field_names.len == statement.getDataCount());
     var row: T = undefined;
     inline for (info.field_names, info.field_types, 0..) |name, Field, index| {
         @field(row, name) = readColumnAlloc(Field, statement, index, allocator) catch |err| {
@@ -437,6 +436,34 @@ fn readRowAlloc(comptime T: type, statement: sqlite.Statement, allocator: Alloca
         };
     }
     return row;
+}
+
+/// Fails with `error.TypeMismatch` unless the current row of `statement` has
+/// as many columns as a `T` reads: one for each field of a struct, or one
+/// for any other type. A row of another shape would leave columns unread or
+/// read columns that are not there, so the check runs in every build mode.
+fn checkColumnCount(comptime T: type, statement: sqlite.Statement, diagnostics: ?*Diagnostics) ColumnError!void {
+    if (statement.getDataCount() != columnCount(T)) return failColumnCount(T, diagnostics);
+}
+
+/// How many columns a row read as a `T` has.
+fn columnCount(comptime T: type) usize {
+    return if (comptime isRow(T)) @typeInfo(T).@"struct".field_names.len else 1;
+}
+
+/// Fills `diagnostics` with what went wrong when the current row had another
+/// number of columns than a `T` reads, and returns `error.TypeMismatch`.
+fn failColumnCount(comptime T: type, diagnostics: ?*Diagnostics) ColumnError {
+    @branchHint(.cold);
+    const count = comptime columnCount(T);
+    const message: [:0]const u8 = if (comptime isRow(T))
+        std.fmt.comptimePrint("a row of {s} reads {d} column{s}, and the statement returns another number", .{
+            @typeName(T), count, if (count == 1) "" else "s",
+        })
+    else
+        std.fmt.comptimePrint("a {s} reads one column, and the statement returns more than one", .{@typeName(T)});
+    describeFailure(diagnostics, .mismatch, message);
+    return error.TypeMismatch;
 }
 
 /// The column at `index` as a `T`, as `Statement.getColumn` reads it, with
@@ -1231,6 +1258,37 @@ test Iterator {
     // A new run ends the iterator that was reading.
     var again = try select.iterate(Note, .{});
     try testing.expectEqual(@as(i64, 1), (try again.next(&diagnostics)).?.id);
+}
+
+test "a row of another shape fails with error.TypeMismatch" {
+    // The check is not an assertion, so this holds in every build mode.
+    const db = try openNotes();
+    defer db.close();
+    var diagnostics: Diagnostics = .{};
+    defer diagnostics.deinit();
+    const gpa = testing.allocator;
+
+    const select: Statement("SELECT id, body, weight FROM note WHERE id = 1") = try .prepare(db, .{}, &diagnostics);
+    defer select.finalize();
+    const Pair = struct { id: i64, body: []const u8 };
+    try testing.expectError(error.TypeMismatch, select.readOne(Pair, .{}, &diagnostics));
+    try testing.expectEqual(sqlite.ResultCode.mismatch, diagnostics.code);
+    try testing.expect(std.mem.endsWith(u8, diagnostics.message, "Pair reads 2 columns, and the statement returns another number"));
+    try testing.expect(!select.statement.isBusy());
+    try testing.expectError(error.TypeMismatch, select.readOne(i64, .{}, &diagnostics));
+    try testing.expectEqualStrings("a i64 reads one column, and the statement returns more than one", diagnostics.message);
+
+    try testing.expectError(error.TypeMismatch, select.readOneAlloc(Pair, gpa, .{}, &diagnostics));
+    try testing.expectError(error.TypeMismatch, select.readAllAlloc(Pair, gpa, .{}, &diagnostics));
+    var rows = try select.iterate(Pair, .{});
+    try testing.expectError(error.TypeMismatch, rows.next(&diagnostics));
+    var copies = try select.iterate(Pair, .{});
+    try testing.expectError(error.TypeMismatch, copies.nextAlloc(gpa, &diagnostics));
+
+    // A struct with more fields than the row has columns fails too.
+    const Quad = struct { id: i64, body: []const u8, weight: ?f64, extra: i64 };
+    try testing.expectError(error.TypeMismatch, select.readOne(Quad, .{}, &diagnostics));
+    try testing.expect(std.mem.endsWith(u8, diagnostics.message, "Quad reads 4 columns, and the statement returns another number"));
 }
 
 test "a typed marker converts its value to its type" {
