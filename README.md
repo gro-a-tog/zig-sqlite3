@@ -63,7 +63,7 @@ pub fn main() !void {
 
     const select: Select = try .prepare(db, .{}, &diagnostics);
     defer select.finalize();
-    var notes = try select.iterator(struct { id: i64, body: []const u8 }, .{});
+    var notes = try select.iterate(struct { id: i64, body: []const u8 }, .{});
     while (try notes.next(&diagnostics)) |note| {
         std.log.info("{d}. {s}", .{ note.id, note.body });
     }
@@ -178,6 +178,10 @@ follows and why:
 - `checkpointWal`. C's name is `wal_checkpoint`. The verb comes first.
 - `getSchemaName`. SQLite's documentation calls "main", "temp" and an
   attached database's name a schema name.
+- `readAllAlloc` in `sqlite.query`, not `readAllocAll`.
+  `std.Io.Reader.readAllocAll` puts `All` last, where it means that the read
+  fills the whole length. Here `All` means every row, and a function that
+  hands over memory ends in `Alloc`, as `std.Io.Dir.readFileAlloc` does.
 
 ## How the Zig layer is written
 
@@ -248,7 +252,8 @@ file before changing the code that follows it.
 | An enum member that is a Zig keyword is written `.@"error"`. | `std/lang.zig`, `Type` |
 | Text known at compile time is read at compile time, and the arguments of a call are checked against it with "expected …, found …" errors. | `std/Io/Writer.zig`, `print`, and `std/fmt.zig`, `Placeholder` |
 | A type made from compile-time arguments calls itself `Self`. | `std/array_list.zig`, `Aligned` |
-| An iterator's `next` returns an error union of an optional, and null again after the last item. | `std/Io/Dir.zig`, `Iterator.next` |
+| A call that runs a statement and reads its rows starts with `read`, says `One` or `All` for how many rows, and ends in `Alloc` when it copies them. The call that returns an iterator is `iterate`. | `std/Io/Dir.zig`, `readFile`, `readFileAlloc` and `iterate`, and `std/Io.zig`, `Queue.getOne` and `Queue.putAll` |
+| An iterator's `next` returns an error union of an optional, and null again after the last item. Its twin that copies is `nextAlloc`. | `std/Io/Dir.zig`, `Iterator.next`, and `std/json/Scanner.zig`, `nextAlloc` |
 | Values read into Zig types with an allocator are the caller's to free, all at once with an arena. | `std/json/static.zig`, `parseFromSliceLeaky`, and `std/zon/parse.zig`, `fromSlice` |
 
 ## Checked statements
@@ -294,19 +299,19 @@ without converting its datatype.
 
 | Call | Returns | Text and blobs in the rows |
 |---|---|---|
-| `one(T, values, diagnostics)` | the first row, or null | belong to the statement until it runs again, resets or finalizes |
-| `oneAlloc(T, allocator, values, diagnostics)` | the first row, or null | are copies in memory from `allocator` |
-| `allAlloc(T, allocator, values, diagnostics)` | every row, in a slice from `allocator` | are copies in memory from `allocator` |
-| `next(diagnostics)` of `iterator(T, values)` | the next row, or null after the last | belong to the statement until the next call |
-| `nextAlloc(allocator, diagnostics)` of `iterator(T, values)` | the next row, or null after the last | are copies in memory from `allocator` |
+| `readOne(T, values, diagnostics)` | the first row, or null | belong to the statement until it runs again, resets or finalizes |
+| `readOneAlloc(T, allocator, values, diagnostics)` | the first row, or null | are copies in memory from `allocator` |
+| `readAllAlloc(T, allocator, values, diagnostics)` | every row, in a slice from `allocator` | are copies in memory from `allocator` |
+| `next(diagnostics)` of `iterate(T, values)` | the next row, or null after the last | belong to the statement until the next call |
+| `nextAlloc(allocator, diagnostics)` of `iterate(T, values)` | the next row, or null after the last | are copies in memory from `allocator` |
 
 `exec(values, diagnostics)` runs a statement to its end and passes over the
-rows it returns. A row from `one` that holds text or a blob keeps the
+rows it returns. A row from `readOne` that holds text or a blob keeps the
 statement on that row, and with it a read transaction, until the statement
-runs again or `reset` ends the run. For a row without them, `one` resets the
-statement before it returns, and `oneAlloc` always does. A column that does
-not fit its field fails with the error of `getColumn`, and the diagnostics
-name the column and the field.
+runs again or `reset` ends the run. For a row without them, `readOne` resets
+the statement before it returns, and `readOneAlloc` always does. A column
+that does not fit its field fails with the error of `getColumn`, and the
+diagnostics name the column and the field.
 
 The copies belong to the caller. An arena frees them together, as std's own
 functions that read into Zig types expect. A call that fails frees the copies
@@ -315,8 +320,8 @@ it made.
 `zig build measure-query -Doptimize=ReleaseFast` times inserts, a scan and
 lookups by key both ways. The statements of `sqlite.query` and the bind and
 step calls that do the same work take the same time per row, within the
-noise of the measurement. The one difference is the reset that `one` makes
-for a row without text, which costs what a call to `reset` costs.
+noise of the measurement. The one difference is the reset that `readOne`
+makes for a row without text, which costs what a call to `reset` costs.
 
 ## What comes from zig-sqlite
 
@@ -325,18 +330,22 @@ for a row without text, which costs what a call to `reset` costs.
 in the copy that `github.com/gro-a-tog/zig-sqlite` keeps on Zig
 master. One is the check of a statement's values at compile time, with the
 syntax of typed markers and the names of their types. The other is reading
-rows into Zig types with `one`, `oneAlloc`, `all` and an iterator with
-`next` and `nextAlloc`. The port is new code on these bindings, and it
-follows this README where zig-sqlite differs.
+rows into Zig types, which zig-sqlite does with `one`, `oneAlloc`, `all` and
+an iterator with `next` and `nextAlloc`. The port is new code on these
+bindings, and it follows this README where zig-sqlite differs.
 
 - A tuple binds by position and a struct by name, and the compiler checks
   the names. zig-sqlite binds a field that names no parameter by its
   position.
 - A value coerces to the type of its typed marker. zig-sqlite asks for
   exactly that type.
-- `all` is `allAlloc`, a failure fills an optional `?*Diagnostics`, and text
-  that `one` reads belongs to the statement, as with `getColumn`.
-  zig-sqlite reads such text into an array.
+- zig-sqlite's `one`, `oneAlloc`, `all` and `iterator` are `readOne`,
+  `readOneAlloc`, `readAllAlloc` and `iterate` here, because a function
+  name in zig-sqlite3 starts with a verb. The iterator keeps `next` and
+  `nextAlloc`, the names std gives an iterator's functions.
+- A failure fills an optional `?*Diagnostics`, and text that `readOne`
+  reads belongs to the statement, as with `getColumn`. zig-sqlite reads such
+  text into an array.
 - The compiler reads comments and numbered parameters as SQLite does, and
   `prepare` checks the result against SQLite.
 

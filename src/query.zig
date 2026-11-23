@@ -3,8 +3,10 @@
 // Parts of this file are ported from zig-sqlite by Vincent Rischmann,
 // https://github.com/vrischmann/zig-sqlite: the syntax of typed markers and
 // the names of their types, the check of the values against the parameters,
-// and the reading of rows into Zig types by `one`, `oneAlloc`, `all` and the
-// iterator. Those parts are under the MIT license, whose notice follows.
+// and the reading of rows into Zig types, which zig-sqlite does in `one`,
+// `oneAlloc`, `all` and `iterator` and this file in `readOne`,
+// `readOneAlloc`, `readAllAlloc` and `iterate`. Those parts are under the MIT
+// license, whose notice follows.
 //
 // Copyright (c) 2020 Vincent Rischmann <vincent@rischmann.fr>
 //
@@ -44,7 +46,7 @@
 //!     const Select = sqlite.query.Statement("SELECT id, body FROM note WHERE id > ?{i64}");
 //!     const select: Select = try .prepare(db, .{}, &diagnostics);
 //!     defer select.finalize();
-//!     var notes = try select.iterator(struct { id: i64, body: []const u8 }, .{after});
+//!     var notes = try select.iterate(struct { id: i64, body: []const u8 }, .{after});
 //!     while (try notes.next(&diagnostics)) |note| {
 //!         std.log.info("{d}: {s}", .{ note.id, note.body });
 //!     }
@@ -148,8 +150,8 @@ pub fn Statement(comptime source: []const u8) type {
         }
 
         /// Ends the current run and drops the values bound to the statement,
-        /// so that SQLite frees its copies of them. Text and blobs that `one`
-        /// or `Iterator.next` returned become invalid.
+        /// so that SQLite frees its copies of them. Text and blobs that
+        /// `readOne` or `Iterator.next` returned become invalid.
         pub fn reset(self: Self) void {
             self.statement.reset();
             self.statement.clearBindings();
@@ -171,8 +173,8 @@ pub fn Statement(comptime source: []const u8) type {
         /// datatype. Text and blobs belong to the statement and stay valid
         /// until it runs again, resets or finalizes. Until then the statement
         /// keeps the row, and with it a read transaction. When `T` holds no
-        /// text or blob, `one` resets the statement before it returns.
-        pub fn one(self: Self, comptime T: type, values: anytype, diagnostics: ?*Diagnostics) ReadError!?T {
+        /// text or blob, `readOne` resets the statement before it returns.
+        pub fn readOne(self: Self, comptime T: type, values: anytype, diagnostics: ?*Diagnostics) ReadError!?T {
             comptime checkRow(T, .view);
             try self.bindValues(values);
             if (!try self.statement.step(diagnostics)) return null;
@@ -184,10 +186,10 @@ pub fn Statement(comptime source: []const u8) type {
             return row;
         }
 
-        /// Like `one`, but copies the text and blobs of the row into memory
-        /// from `allocator`, and resets the statement before it returns. The
-        /// caller frees the copies.
-        pub fn oneAlloc(
+        /// Like `readOne`, but copies the text and blobs of the row into
+        /// memory from `allocator`, and resets the statement before it
+        /// returns. The caller frees the copies.
+        pub fn readOneAlloc(
             self: Self,
             comptime T: type,
             allocator: Allocator,
@@ -202,10 +204,11 @@ pub fn Statement(comptime source: []const u8) type {
         }
 
         /// Runs the statement with `values` bound to its parameters and reads
-        /// every row it returns as a `T`, as `one` reads the first. The slice
-        /// of rows and the text and blobs in them are copies in memory from
-        /// `allocator`, which the caller frees. An arena frees them together.
-        pub fn allAlloc(
+        /// every row it returns as a `T`, as `readOne` reads the first. The
+        /// slice of rows and the text and blobs in them are copies in memory
+        /// from `allocator`, which the caller frees. An arena frees them
+        /// together.
+        pub fn readAllAlloc(
             self: Self,
             comptime T: type,
             allocator: Allocator,
@@ -229,10 +232,10 @@ pub fn Statement(comptime source: []const u8) type {
         }
 
         /// Binds `values` to the parameters and returns an iterator over the
-        /// rows of the statement, each read as a `T` as `one` reads the
+        /// rows of the statement, each read as a `T` as `readOne` reads the
         /// first. The iterator belongs to the statement, and the next run of
         /// the statement ends it.
-        pub fn iterator(self: Self, comptime T: type, values: anytype) Error!Iterator(T) {
+        pub fn iterate(self: Self, comptime T: type, values: anytype) Error!Iterator(T) {
             comptime checkRow(T, .copy);
             try self.bindValues(values);
             return .{ .statement = self.statement };
@@ -303,7 +306,7 @@ pub fn Statement(comptime source: []const u8) type {
 }
 
 /// Reads the rows of a statement as `T` values, one for each call of `next`
-/// or `nextAlloc`. `Statement.iterator` makes one.
+/// or `nextAlloc`. `Statement.iterate` makes one.
 pub fn Iterator(comptime T: type) type {
     return struct {
         const Self = @This();
@@ -363,7 +366,7 @@ fn checkValue(comptime T: type, comptime ownership: Ownership, comptime context:
         .pointer => |pointer| if (pointer.size == .slice and pointer.child == u8 and (pointer.sentinel() orelse 0) == 0) {
             if (ownership == .copy or pointer.attrs.@"const") return;
             @compileError("a column cannot be read into a " ++ @typeName(T) ++ context ++
-                " without an allocator, because its text belongs to the statement; oneAlloc, allAlloc and nextAlloc copy it");
+                " without an allocator, because its text belongs to the statement; readOneAlloc, readAllAlloc and nextAlloc copy it");
         },
         else => {},
     }
@@ -951,13 +954,13 @@ test "exec binds a tuple by position and a struct by name" {
     const select: Statement("SELECT body, weight FROM note WHERE id = ?") = try .prepare(db, .{}, &diagnostics);
     defer select.finalize();
     const Row = struct { body: []const u8, weight: ?f64 };
-    const ten = (try select.one(Row, .{10}, &diagnostics)).?;
+    const ten = (try select.readOne(Row, .{10}, &diagnostics)).?;
     try testing.expectEqualStrings("ten", ten.body);
     try testing.expectEqual(@as(?f64, 10.5), ten.weight);
-    const eleven = (try select.one(Row, .{11}, &diagnostics)).?;
+    const eleven = (try select.readOne(Row, .{11}, &diagnostics)).?;
     try testing.expectEqualStrings("eleven", eleven.body);
     try testing.expectEqual(@as(?f64, 0.25), eleven.weight);
-    const twelve = (try select.one(Row, .{12}, &diagnostics)).?;
+    const twelve = (try select.readOne(Row, .{12}, &diagnostics)).?;
     try testing.expectEqualStrings("!!", twelve.body);
     try testing.expectEqual(@as(?f64, 12.5), twelve.weight);
 }
@@ -973,10 +976,10 @@ test "exec runs a statement that returns rows to its end" {
     try testing.expect(!insert.statement.isBusy());
     const count: Statement("SELECT count(*) FROM note") = try .prepare(db, .{}, &diagnostics);
     defer count.finalize();
-    try testing.expectEqual(@as(?i64, 5), try count.one(i64, .{}, &diagnostics));
+    try testing.expectEqual(@as(?i64, 5), try count.readOne(i64, .{}, &diagnostics));
 }
 
-test "Statement.one" {
+test "Statement.readOne" {
     const db = try openNotes();
     defer db.close();
     var diagnostics: Diagnostics = .{};
@@ -986,7 +989,7 @@ test "Statement.one" {
     defer select.finalize();
     const Note = struct { id: i64, body: []const u8, weight: ?f64, data: ?sqlite.Blob, direction: Direction };
 
-    const first = (try select.one(Note, .{1}, &diagnostics)).?;
+    const first = (try select.readOne(Note, .{1}, &diagnostics)).?;
     try testing.expectEqual(@as(i64, 1), first.id);
     try testing.expectEqualStrings("Buy milk", first.body);
     try testing.expectEqual(@as(?f64, 0.5), first.weight);
@@ -996,29 +999,29 @@ test "Statement.one" {
     try testing.expect(select.statement.isBusy());
 
     // NULL reads as null, and the next run resets the statement first.
-    const second = (try select.one(Note, .{2}, &diagnostics)).?;
+    const second = (try select.readOne(Note, .{2}, &diagnostics)).?;
     try testing.expectEqualStrings("Call the plumber", second.body);
     try testing.expectEqual(@as(?f64, null), second.weight);
     try testing.expectEqual(@as(?sqlite.Blob, null), second.data);
     select.reset();
     try testing.expect(!select.statement.isBusy());
 
-    try testing.expectEqual(@as(?Note, null), try select.one(Note, .{4}, &diagnostics));
+    try testing.expectEqual(@as(?Note, null), try select.readOne(Note, .{4}, &diagnostics));
 
     // A single value reads the only column. Without text the statement
     // resets at once.
     const body: Statement("SELECT body FROM note WHERE id = ?") = try .prepare(db, .{}, &diagnostics);
     defer body.finalize();
-    try testing.expectEqualStrings("Buy milk", (try body.one([]const u8, .{1}, &diagnostics)).?);
-    try testing.expectEqualStrings("Buy milk", (try body.one([:0]const u8, .{1}, &diagnostics)).?);
+    try testing.expectEqualStrings("Buy milk", (try body.readOne([]const u8, .{1}, &diagnostics)).?);
+    try testing.expectEqualStrings("Buy milk", (try body.readOne([:0]const u8, .{1}, &diagnostics)).?);
     const weight: Statement("SELECT weight FROM note WHERE id = ?") = try .prepare(db, .{}, &diagnostics);
     defer weight.finalize();
-    try testing.expectEqual(@as(??f64, @as(?f64, null)), try weight.one(?f64, .{2}, &diagnostics));
-    try testing.expectEqual(@as(??f64, 0.5), try weight.one(?f64, .{1}, &diagnostics));
+    try testing.expectEqual(@as(??f64, @as(?f64, null)), try weight.readOne(?f64, .{2}, &diagnostics));
+    try testing.expectEqual(@as(??f64, 0.5), try weight.readOne(?f64, .{1}, &diagnostics));
     try testing.expect(!weight.statement.isBusy());
 }
 
-test "Statement.oneAlloc" {
+test "Statement.readOneAlloc" {
     const db = try openNotes();
     defer db.close();
     var diagnostics: Diagnostics = .{};
@@ -1027,13 +1030,13 @@ test "Statement.oneAlloc" {
 
     const select: Statement("SELECT body, data FROM note WHERE id = ?{i64}") = try .prepare(db, .{}, &diagnostics);
     const Row = struct { body: [:0]u8, data: ?sqlite.Blob };
-    const row = (try select.oneAlloc(Row, gpa, .{1}, &diagnostics)).?;
+    const row = (try select.readOneAlloc(Row, gpa, .{1}, &diagnostics)).?;
     defer gpa.free(row.body);
     defer gpa.free(row.data.?.bytes);
     try testing.expect(!select.statement.isBusy());
-    const body = (try select.oneAlloc(struct { body: []u8, data: ?sqlite.Blob }, gpa, .{2}, &diagnostics)).?;
+    const body = (try select.readOneAlloc(struct { body: []u8, data: ?sqlite.Blob }, gpa, .{2}, &diagnostics)).?;
     defer gpa.free(body.body);
-    try testing.expectEqual(@as(?Row, null), try select.oneAlloc(Row, gpa, .{4}, &diagnostics));
+    try testing.expectEqual(@as(?Row, null), try select.readOneAlloc(Row, gpa, .{4}, &diagnostics));
     // The copies outlive the statement.
     select.finalize();
     try testing.expectEqualStrings("Buy milk", row.body);
@@ -1042,7 +1045,7 @@ test "Statement.oneAlloc" {
     try testing.expectEqual(@as(?sqlite.Blob, null), body.data);
 }
 
-test "Statement.allAlloc" {
+test "Statement.readAllAlloc" {
     const db = try openNotes();
     defer db.close();
     var diagnostics: Diagnostics = .{};
@@ -1054,7 +1057,7 @@ test "Statement.allAlloc" {
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const notes = try select.allAlloc(Note, arena_state.allocator(), .{1000}, &diagnostics);
+    const notes = try select.readAllAlloc(Note, arena_state.allocator(), .{1000}, &diagnostics);
     try testing.expectEqual(@as(usize, 3), notes.len);
     try testing.expectEqualStrings("Buy milk", notes[0].body);
     try testing.expectEqualSlices(u8, "\x00\xff", notes[0].data.?.bytes);
@@ -1067,20 +1070,20 @@ test "Statement.allAlloc" {
     const gpa = testing.allocator;
     const texts: Statement("SELECT body FROM note WHERE id < ?{i64} ORDER BY id") = try .prepare(db, .{}, &diagnostics);
     defer texts.finalize();
-    const bodies = try texts.allAlloc([]const u8, gpa, .{3}, &diagnostics);
+    const bodies = try texts.readAllAlloc([]const u8, gpa, .{3}, &diagnostics);
     defer {
         for (bodies) |text| gpa.free(text);
         gpa.free(bodies);
     }
     try testing.expectEqual(@as(usize, 2), bodies.len);
     try testing.expectEqualStrings("Call the plumber", bodies[1]);
-    const none = try select.allAlloc(Note, gpa, .{0}, &diagnostics);
+    const none = try select.readAllAlloc(Note, gpa, .{0}, &diagnostics);
     try testing.expectEqual(@as(usize, 0), none.len);
 
     // A row that does not fit frees the rows before it.
     const ids: Statement("SELECT body, id FROM note ORDER BY id") = try .prepare(db, .{}, &diagnostics);
     defer ids.finalize();
-    try testing.expectError(error.Overflow, ids.allAlloc(struct { body: []const u8, id: u8 }, gpa, .{}, &diagnostics));
+    try testing.expectError(error.Overflow, ids.readAllAlloc(struct { body: []const u8, id: u8 }, gpa, .{}, &diagnostics));
     try testing.expectEqualStrings("column 1 cannot be read into the field id, a u8, because its integer does not fit", diagnostics.message);
     try testing.expect(!ids.statement.isBusy());
 }
@@ -1095,7 +1098,7 @@ test Iterator {
     defer select.finalize();
     const Note = struct { id: i64, body: []const u8 };
 
-    var notes = try select.iterator(Note, .{});
+    var notes = try select.iterate(Note, .{});
     var count: usize = 0;
     while (try notes.next(&diagnostics)) |note| : (count += 1) {
         try testing.expect(note.body.len > 0);
@@ -1107,13 +1110,13 @@ test Iterator {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var copies = try select.iterator(Note, .{});
+    var copies = try select.iterate(Note, .{});
     const first = (try copies.nextAlloc(arena, &diagnostics)).?;
     const second = (try copies.nextAlloc(arena, &diagnostics)).?;
     try testing.expectEqualStrings("Buy milk", first.body);
     try testing.expectEqualStrings("Call the plumber", second.body);
     // A new run ends the iterator that was reading.
-    var again = try select.iterator(Note, .{});
+    var again = try select.iterate(Note, .{});
     try testing.expectEqual(@as(i64, 1), (try again.next(&diagnostics)).?.id);
 }
 
@@ -1126,7 +1129,7 @@ test "a typed marker converts its value to its type" {
     defer types.finalize();
     var buffer = "mutable".*;
     const Types = struct { []const u8, []const u8, []const u8, []const u8, []const u8, []const u8 };
-    const row = (try types.one(Types, .{ 3, 3, @as(?i32, null), @as(?u32, 7), @as([]u8, &buffer), sqlite.Blob{ .bytes = "" } }, &diagnostics)).?;
+    const row = (try types.readOne(Types, .{ 3, 3, @as(?i32, null), @as(?u32, 7), @as([]u8, &buffer), sqlite.Blob{ .bytes = "" } }, &diagnostics)).?;
     try testing.expectEqualStrings("real", row[0]);
     try testing.expectEqualStrings("integer", row[1]);
     try testing.expectEqualStrings("null", row[2]);
@@ -1143,16 +1146,16 @@ test "a column that does not fit fills the diagnostics" {
 
     const select: Statement("SELECT id, body, direction FROM note WHERE id = ?") = try .prepare(db, .{}, &diagnostics);
     defer select.finalize();
-    try testing.expectError(error.TypeMismatch, select.one(struct { id: i64, body: i64, direction: Direction }, .{1}, &diagnostics));
+    try testing.expectError(error.TypeMismatch, select.readOne(struct { id: i64, body: i64, direction: Direction }, .{1}, &diagnostics));
     try testing.expectEqual(sqlite.ResultCode.mismatch, diagnostics.code);
     try testing.expectEqualStrings("column 1 cannot be read into the field body, a i64, because it holds NULL or another datatype", diagnostics.message);
     try testing.expect(!select.statement.isBusy());
-    try testing.expectError(error.InvalidEnumTag, select.one(struct { id: i64, body: []const u8, direction: Direction }, .{300}, &diagnostics));
+    try testing.expectError(error.InvalidEnumTag, select.readOne(struct { id: i64, body: []const u8, direction: Direction }, .{300}, &diagnostics));
     try testing.expectEqualStrings("column 2 cannot be read into the field direction, a query.Direction, because its text names no tag", diagnostics.message);
 
     const body: Statement("SELECT body FROM note WHERE id = ?") = try .prepare(db, .{}, &diagnostics);
     defer body.finalize();
-    try testing.expectError(error.TypeMismatch, body.oneAlloc(f64, testing.allocator, .{1}, &diagnostics));
+    try testing.expectError(error.TypeMismatch, body.readOneAlloc(f64, testing.allocator, .{1}, &diagnostics));
     try testing.expectEqualStrings("column 0 cannot be read into a f64, because it holds NULL or another datatype", diagnostics.message);
 }
 

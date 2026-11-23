@@ -91,6 +91,12 @@ Parts of it come from zig-sqlite under the MIT license. Keep the notice at
 the top of `src/query.zig`, and copy it to the top of any other file that
 takes code from zig-sqlite.
 
+Its function names follow std as the rest of the bindings do, verb first,
+even where zig-sqlite chose other names. zig-sqlite's `one`, `oneAlloc`,
+`all` and `iterator` are `readOne`, `readOneAlloc`, `readAllAlloc` and
+`iterate` here, and the iterator keeps std's `next`. `README.md` names the
+std functions that each name follows.
+
 Its parser follows SQLite's tokenizer, and `prepare` checks the parser
 against SQLite. Each parser test prepares its SQL text, so SQLite checks a
 new case too. Before and after a change to how it binds or reads, run

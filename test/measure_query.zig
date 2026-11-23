@@ -79,8 +79,8 @@ fn time(io: Io, cases: *Cases, comptime name: []const u8, is_checked: bool) !u64
     } else if (comptime std.mem.eql(u8, name, "lookup without text")) {
         if (is_checked) try cases.lookupWeightChecked() else try cases.lookupWeightByHand(false);
     } else {
-        // `one` resets a statement whose row holds no text right after the
-        // read, so the calls by hand do that too.
+        // `readOne` resets a statement whose row holds no text right after
+        // the read, so the calls by hand do that too.
         if (is_checked) try cases.lookupWeightChecked() else try cases.lookupWeightByHand(true);
     }
     const elapsed = start.durationTo(.now(io, .awake));
@@ -163,7 +163,7 @@ const Cases = struct {
     }
 
     fn scanChecked(cases: *Cases) !void {
-        var rows = try cases.select_checked.iterator(Row, .{});
+        var rows = try cases.select_checked.iterate(Row, .{});
         while (try rows.next(cases.diagnostics)) |row| cases.add(row);
     }
 
@@ -178,7 +178,7 @@ const Cases = struct {
 
     fn lookupChecked(cases: *Cases) !void {
         for (0..row_count) |n| {
-            if (try cases.lookup_checked.one(Row, .{@as(i64, @intCast(n))}, cases.diagnostics)) |row| cases.add(row);
+            if (try cases.lookup_checked.readOne(Row, .{@as(i64, @intCast(n))}, cases.diagnostics)) |row| cases.add(row);
         }
         cases.lookup_checked.reset();
     }
@@ -197,7 +197,7 @@ const Cases = struct {
 
     fn lookupWeightChecked(cases: *Cases) !void {
         for (0..row_count) |n| {
-            if (try cases.lookup_weight_checked.one(f64, .{@as(i64, @intCast(n))}, cases.diagnostics)) |weight| {
+            if (try cases.lookup_weight_checked.readOne(f64, .{@as(i64, @intCast(n))}, cases.diagnostics)) |weight| {
                 cases.checksum +%= @intFromFloat(weight);
             }
         }

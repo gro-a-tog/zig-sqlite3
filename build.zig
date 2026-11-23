@@ -118,7 +118,7 @@ pub fn build(b: *std.Build) void {
         .{ .file = "query_marker_unsigned_64", .message = "the typed marker {u64} in 'SELECT body FROM note WHERE id = ?{u64}' names a u64, which may not fit an i64" },
         .{ .file = "query_field_names_no_parameter", .message = "expected a field 'body' for the parameter :body of 'INSERT INTO note (id, body) VALUES (:id, :body)'" },
         .{ .file = "query_read_pointer", .message = "a column cannot be read into a *const i64 for the field 'id'" },
-        .{ .file = "query_read_mutable_text", .message = "a column cannot be read into a []u8 without an allocator, because its text belongs to the statement; oneAlloc, allAlloc and nextAlloc copy it" },
+        .{ .file = "query_read_mutable_text", .message = "a column cannot be read into a []u8 without an allocator, because its text belongs to the statement; readOneAlloc, readAllAlloc and nextAlloc copy it" },
         .{ .file = "query_skipped_parameter", .message = "'SELECT body FROM note WHERE id = ?2' has no marker for parameter 1, which a higher number skips" },
         .{ .file = "query_unclosed_quote", .message = "'SELECT body FROM note WHERE body = 'it''s' opens a ' without closing it" },
     };

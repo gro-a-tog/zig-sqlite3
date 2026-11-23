@@ -59,7 +59,7 @@ fn keepNotes(io: std.Io, path: [:0]const u8, notes: []const [:0]const u8, diagno
     var stdout = std.Io.File.stdout().writer(io, &buffer);
     const select: Select = try .prepare(db, .{}, diagnostics);
     defer select.finalize();
-    var rows = try select.iterator(Note, .{});
+    var rows = try select.iterate(Note, .{});
     while (try rows.next(diagnostics)) |note| {
         try stdout.interface.print("{d}. {s}\n", .{ note.id, note.body });
     }
