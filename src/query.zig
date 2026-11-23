@@ -169,6 +169,16 @@ pub fn Statement(comptime source: []const u8) type {
             while (try self.statement.step(diagnostics)) {}
         }
 
+        /// Runs the statement with `values` bound to its parameters and
+        /// returns whether it returns a row. It steps once, reads no column,
+        /// and resets the statement before it returns, so the statement holds
+        /// no read transaction afterwards.
+        pub fn hasRow(self: Self, values: anytype, diagnostics: ?*Diagnostics) Error!bool {
+            try self.bindValues(values);
+            defer self.statement.reset();
+            return self.statement.step(diagnostics);
+        }
+
         /// Runs the statement with `values` bound to its parameters and reads
         /// its first row as a `T`, or returns null when it returns no row.
         ///
@@ -1031,6 +1041,27 @@ test "exec runs a statement that returns rows to its end" {
     const count: Statement("SELECT count(*) FROM note") = try .prepare(db, .{}, &diagnostics);
     defer count.finalize();
     try testing.expectEqual(@as(?i64, 5), try count.readOne(i64, .{}, &diagnostics));
+}
+
+test "Statement.hasRow" {
+    const db = try openNotes();
+    defer db.close();
+    var diagnostics: Diagnostics = .{};
+    defer diagnostics.deinit();
+
+    const exists: Statement("SELECT 1 FROM note WHERE id = ?{i64}") = try .prepare(db, .{}, &diagnostics);
+    defer exists.finalize();
+    try testing.expect(try exists.hasRow(.{1}, &diagnostics));
+    try testing.expect(!exists.statement.isBusy());
+    try testing.expect(!try exists.hasRow(.{4}, &diagnostics));
+
+    // It reads no column, so the row may have any number of columns of any
+    // datatype.
+    const any: Statement("SELECT body, data, weight FROM note WHERE direction = :direction") = try .prepare(db, .{}, &diagnostics);
+    defer any.finalize();
+    try testing.expect(try any.hasRow(.{ .direction = "incoming" }, &diagnostics));
+    try testing.expect(!any.statement.isBusy());
+    try testing.expect(!try any.hasRow(.{ .direction = "upward" }, &diagnostics));
 }
 
 test "Statement.readOne" {

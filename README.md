@@ -255,6 +255,7 @@ file before changing the code that follows it.
 | Text known at compile time is read at compile time, and the arguments of a call are checked against it with "expected …, found …" errors. | `std/Io/Writer.zig`, `print`, and `std/fmt.zig`, `Placeholder` |
 | A type made from compile-time arguments calls itself `Self`. | `std/array_list.zig`, `Aligned` |
 | A call that runs a statement and reads its rows starts with `read`, says `One` or `All` for how many rows, and ends in `Alloc` when it copies them. The call that returns an iterator is `iterate`. | `std/Io/Dir.zig`, `readFile`, `readFileAlloc` and `iterate`, and `std/Io.zig`, `Queue.getOne` and `Queue.putAll` |
+| A function that tells whether a statement returns a row is `hasRow`, as a function of std that tells whether something has a part is `hasX`. | `std/zig/Zoir.zig`, `hasCompileErrors`, and `std/fmt.zig`, `hasUnusedArgs` |
 | An iterator's `next` returns an error union of an optional, and null again after the last item. Its twin that copies is `nextAlloc`. | `std/Io/Dir.zig`, `Iterator.next`, and `std/json/Scanner.zig`, `nextAlloc` |
 | Values read into Zig types with an allocator are the caller's to free, all at once with an arena. | `std/json/static.zig`, `parseFromSliceLeaky`, and `std/zon/parse.zig`, `fromSlice` |
 | A copy that may hold a secret is memory the caller owns and wipes with `std.crypto.secureZero`, and a read that fails overwrites what it already copied. | `std/crypto.zig`, `secureZero`, and `std/crypto/aes_gcm.zig`, `decrypt` |
@@ -312,11 +313,13 @@ without converting its datatype.
 | `readAllAlloc(T, allocator, values, diagnostics)` | every row, in a slice from `allocator` | are copies in memory from `allocator` |
 | `next(diagnostics)` of `iterate(T, values)` | the next row, or null after the last | belong to the statement until the next call |
 | `nextAlloc(allocator, diagnostics)` of `iterate(T, values)` | the next row, or null after the last | are copies in memory from `allocator` |
+| `hasRow(values, diagnostics)` | whether the statement returns a row | are not read |
 
 `exec(values, diagnostics)` runs a statement to its end and passes over the
-rows it returns. A row from `readOne` that holds text or a blob keeps the
-statement on that row, and with it a read transaction, until the statement
-runs again or `reset` ends the run. For a row without them, `readOne` resets
+rows it returns. `hasRow` steps once, reads no column and resets the
+statement, which suits a check whether a row exists. A row from `readOne`
+that holds text or a blob keeps the statement on that row, and with it a
+read transaction, until the statement runs again or `reset` ends the run. For a row without them, `readOne` resets
 the statement before it returns, and `readOneAlloc` always does. A column
 that does not fit its field fails with the error of `getColumn`, and the
 diagnostics name the column and the field. A row with another number of
