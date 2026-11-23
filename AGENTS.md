@@ -79,6 +79,23 @@ A failure is an error from `Error`. A function whose failure SQLite explains
 in words takes a `?*Diagnostics` last. A function that hands over memory
 takes a `std.mem.Allocator` and ends in `Alloc`.
 
+## The checked layer
+
+`src/query.zig` is `sqlite.query`, the statements whose SQL text the
+compiler checks. It calls only public declarations of the bindings and no C
+function, and the bindings never call it. It does not follow C function for
+function, so `src/upstream.zig` has no entry for it and its doc comments say
+no "Wraps". When it needs something the bindings lack, bind that first.
+
+Parts of it come from zig-sqlite under the MIT license. Keep the notice at
+the top of `src/query.zig`, and copy it to the top of any other file that
+takes code from zig-sqlite.
+
+Its parser follows SQLite's tokenizer, and `prepare` checks the parser
+against SQLite. Each parser test prepares its SQL text, so SQLite checks a
+new case too. Before and after a change to how it binds or reads, run
+`zig build measure-query -Doptimize=ReleaseFast`, and report both.
+
 ## Upstream's C is read-only
 
 `build.zig.zon` pins one commit of `gro-a-tog/sqlite`, which holds the
@@ -100,6 +117,7 @@ it.
 ## License
 
 The project is GPL-3.0-or-later. Each source file starts with the SPDX line.
+A file with code from zig-sqlite says `GPL-3.0-or-later AND MIT`.
 
 ## Proof
 

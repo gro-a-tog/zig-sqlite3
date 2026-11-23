@@ -35,10 +35,49 @@ pub fn main() !void {
 }
 ```
 
-`examples/notes.zig` is a complete program.
+On top of that layer, `sqlite.query` has statements whose SQL text the
+compiler reads. It counts the parameters of each statement, checks the
+values of every call against them, and checks each value against the type
+that a marker such as `?{text}` names. Rows come back as Zig values in one
+call. The same program with it:
+
+```zig
+const std = @import("std");
+const sqlite = @import("sqlite");
+
+const Insert = sqlite.query.Statement("INSERT INTO note (body) VALUES (?{text})");
+const Select = sqlite.query.Statement("SELECT id, body FROM note ORDER BY id");
+
+pub fn main() !void {
+    var diagnostics: sqlite.Diagnostics = .{};
+    defer diagnostics.deinit();
+    errdefer std.log.err("{f}", .{diagnostics});
+
+    const db: sqlite.Database = try .open("notes.db", .{}, &diagnostics);
+    defer db.close();
+    try db.exec("CREATE TABLE IF NOT EXISTS note (id INTEGER PRIMARY KEY, body TEXT NOT NULL)", &diagnostics);
+
+    const insert: Insert = try .prepare(db, .{}, &diagnostics);
+    defer insert.finalize();
+    try insert.exec(.{"Buy milk"}, &diagnostics);
+
+    const select: Select = try .prepare(db, .{}, &diagnostics);
+    defer select.finalize();
+    var notes = try select.iterator(struct { id: i64, body: []const u8 }, .{});
+    while (try notes.next(&diagnostics)) |note| {
+        std.log.info("{d}. {s}", .{ note.id, note.body });
+    }
+}
+```
+
+`insert.exec(.{})` or `insert.exec(.{ "Buy milk", 2 })` does not compile, and
+neither does `insert.exec(.{42})`. `examples/notes.zig` and
+`examples/checked_notes.zig` are the two programs in full.
 
 Licensed under the GNU General Public License, version 3 or later. See
-[LICENSE](LICENSE). SQLite itself is in the public domain.
+[LICENSE](LICENSE). SQLite itself is in the public domain. Parts of
+`src/query.zig` come from zig-sqlite under the MIT license, as "What comes
+from zig-sqlite" says.
 
 ## Depend on it
 
@@ -67,8 +106,10 @@ be linked.
 | `zig build test` | Runs every test and builds the examples. |
 | `zig build lint` | Checks the code against the conventions std follows. See [lint/README.md](lint/README.md). |
 | `zig build example-notes -- <file> [<note>...]` | Runs `examples/notes.zig`. |
+| `zig build example-checked_notes -- <file> [<note>...]` | Runs `examples/checked_notes.zig`, the same program on `sqlite.query`. |
+| `zig build measure-query -Doptimize=ReleaseFast` | Times `sqlite.query` against the bind and step calls that do the same work. See "Checked statements". |
 
-## The two layers
+## The layers
 
 `sqlite.c` is the raw layer: `sqlite3.h` of the pinned commit, translated by
 `zig translate-c` during the build. Nobody copies a C declaration by hand.
@@ -78,6 +119,11 @@ Everything else in the module is the Zig layer, and it is what callers use.
 contains `@ptrCast`, `@alignCast`, `@constCast`, `@intFromPtr`, `anyopaque`
 or `[*c]`, or uses `sqlite.c`. An example that needs one of those has found
 a hole in the Zig layer, and the fix belongs there.
+
+`sqlite.query` is part of the Zig layer. It calls only the public
+declarations of the bindings and no C function. It wraps no C function
+either, so `src/upstream.zig` does not account for it. "Checked statements"
+describes it.
 
 ## How a Zig name relates to its C name
 
@@ -200,6 +246,105 @@ file before changing the code that follows it.
 | A typed function becomes a C callback through a local struct with a `callconv(.c)` function. | `std/Thread.zig`, `PosixThreadImpl.spawn` |
 | A span of time is a `std.Io.Duration`. | `std/Io.zig`, `Duration` |
 | An enum member that is a Zig keyword is written `.@"error"`. | `std/lang.zig`, `Type` |
+| Text known at compile time is read at compile time, and the arguments of a call are checked against it with "expected …, found …" errors. | `std/Io/Writer.zig`, `print`, and `std/fmt.zig`, `Placeholder` |
+| A type made from compile-time arguments calls itself `Self`. | `std/array_list.zig`, `Aligned` |
+| An iterator's `next` returns an error union of an optional, and null again after the last item. | `std/Io/Dir.zig`, `Iterator.next` |
+| Values read into Zig types with an allocator are the caller's to free, all at once with an arena. | `std/json/static.zig`, `parseFromSliceLeaky`, and `std/zon/parse.zig`, `fromSlice` |
+
+## Checked statements
+
+`sqlite.query.Statement(sql)` is the type of a statement compiled from SQL
+text that the compiler has read. `prepare` compiles it on a connection and
+`finalize` frees it. The type keeps the text that SQLite compiles in `sql`
+and the parameters in `parameters`, and a program keeps such statements in
+fields of that type. SQL text that only exists at run time goes through
+`Database.prepare`.
+
+The compiler reads the text the way SQLite's tokenizer does. It passes over
+strings, quoted names and comments, numbers the parameters as SQLite does,
+and fails to compile when SQLite could not read the text the same way, for
+example when the text leaves a quote open. `prepare` then asks SQLite for the number
+and the names of the parameters, and fails with `error.Misuse` when they
+differ from the compiler's.
+
+Every run binds a value to each parameter.
+
+- A tuple binds by position. Its first value goes to the parameter that
+  SQLite numbers 1, and it holds exactly one value for each parameter.
+- A struct binds by name, so every parameter needs a name. A field binds
+  every parameter that has its name after the prefix, so `.id` binds `:id`,
+  `@id` and `$id`. A field that names no parameter does not compile, and
+  neither does a parameter without a field.
+
+A typed marker puts a type in braces right after a marker, as in `?{i64}`,
+`?2{text}` and `:body{?text}`. SQLite never sees the braces. The value of
+that parameter coerces to the type, as an argument coerces to the type of a
+parameter of a function, and binds as that type, so `?{f64}` binds the
+literal `3` as a floating-point number. A value whose parameter has no typed
+marker binds the way `Statement.bind` binds it. The names of the types come
+from zig-sqlite: `bool`, the integer types, `usize` and `isize`, `f16`,
+`f32` and `f64`, text as `text`, `[]const u8` or `[]u8`, `sqlite.Blob` as
+`blob`, and each of them after `?` for a value that may be NULL. A type that
+`Statement.bind` cannot bind, such as `u64` or `f128`, does not compile.
+
+Each call below reads rows as a `T`. A struct reads the columns in order,
+one field for each, and any other type reads the only column. The types are
+those that `Statement.getColumn` reads, and like it they read a column
+without converting its datatype.
+
+| Call | Returns | Text and blobs in the rows |
+|---|---|---|
+| `one(T, values, diagnostics)` | the first row, or null | belong to the statement until it runs again, resets or finalizes |
+| `oneAlloc(T, allocator, values, diagnostics)` | the first row, or null | are copies in memory from `allocator` |
+| `allAlloc(T, allocator, values, diagnostics)` | every row, in a slice from `allocator` | are copies in memory from `allocator` |
+| `next(diagnostics)` of `iterator(T, values)` | the next row, or null after the last | belong to the statement until the next call |
+| `nextAlloc(allocator, diagnostics)` of `iterator(T, values)` | the next row, or null after the last | are copies in memory from `allocator` |
+
+`exec(values, diagnostics)` runs a statement to its end and passes over the
+rows it returns. A row from `one` that holds text or a blob keeps the
+statement on that row, and with it a read transaction, until the statement
+runs again or `reset` ends the run. For a row without them, `one` resets the
+statement before it returns, and `oneAlloc` always does. A column that does
+not fit its field fails with the error of `getColumn`, and the diagnostics
+name the column and the field.
+
+The copies belong to the caller. An arena frees them together, as std's own
+functions that read into Zig types expect. A call that fails frees the copies
+it made.
+
+`zig build measure-query -Doptimize=ReleaseFast` times inserts, a scan and
+lookups by key both ways. The statements of `sqlite.query` and the bind and
+step calls that do the same work take the same time per row, within the
+noise of the measurement. The one difference is the reset that `one` makes
+for a row without text, which costs what a call to `reset` costs.
+
+## What comes from zig-sqlite
+
+`sqlite.query` ports two features of
+[zig-sqlite](https://github.com/vrischmann/zig-sqlite) by Vincent Rischmann,
+in the copy that `github.com/gro-a-tog/zig-sqlite` keeps on Zig
+master. One is the check of a statement's values at compile time, with the
+syntax of typed markers and the names of their types. The other is reading
+rows into Zig types with `one`, `oneAlloc`, `all` and an iterator with
+`next` and `nextAlloc`. The port is new code on these bindings, and it
+follows this README where zig-sqlite differs.
+
+- A tuple binds by position and a struct by name, and the compiler checks
+  the names. zig-sqlite binds a field that names no parameter by its
+  position.
+- A value coerces to the type of its typed marker. zig-sqlite asks for
+  exactly that type.
+- `all` is `allAlloc`, a failure fills an optional `?*Diagnostics`, and text
+  that `one` reads belongs to the statement, as with `getColumn`.
+  zig-sqlite reads such text into an array.
+- The compiler reads comments and numbered parameters as SQLite does, and
+  `prepare` checks the result against SQLite.
+
+zig-sqlite is under the MIT license, and zig-sqlite3 is under the GNU General
+Public License, version 3 or later. The MIT license lets its code become part
+of a work under the GPL as long as its copyright and permission notice stay
+with the code. `src/query.zig` begins with that notice, and zig-sqlite3 as a whole
+stays under GPL-3.0-or-later.
 
 ## How SQLite is compiled
 
@@ -265,15 +410,20 @@ timeout, because waiting there could deadlock.
 `zig build test` runs four groups:
 
 - The unit tests in `src/`. They open databases in memory and in temporary
-  directories under `.zig-cache/tmp`.
+  directories under `.zig-cache/tmp`. Those of `src/query.zig` prepare each
+  SQL text they parse, so SQLite confirms every parameter the compiler finds.
 - The account of `sqlite3.h` in `src/upstream.zig`, described below.
 - The files in `test/compile_errors/`, each a mistake that must fail to
   compile: binding a `u64`, a pointer, or a value instead of a tuple,
   reading text as bytes the caller may change, reading a row into a type
   that is not a struct, and busy handlers with the wrong return type or with
-  data passed by value.
+  data passed by value. For `sqlite.query` they are too few values, too many
+  values, a value of the wrong type for its typed marker, a typed marker for
+  a `u64`, a struct field that names no parameter, a field that no column
+  can be read into, text the caller may change without an allocator, a
+  numbered parameter that skips a number, and a quote left open.
 - The check on `examples/`, in `test/examples.zig`, and the build of each
-  example.
+  example and of `test/measure_query.zig`.
 
 ## Moving to a new SQLite release
 
