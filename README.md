@@ -301,6 +301,16 @@ doubles. So `?{u64}` and `?{f128}` do not compile, and neither does
 `?{usize}` on a 64-bit target, where `usize` is `u64`. Name `?{i64}`
 instead and cast the value to `i64` first, or name `?{f64}` for a float.
 
+A typed marker may also name an enum by a name that is none of those above,
+as `?{Direction}` and `?{Store.Trust}` do. The compiler cannot reach the
+enum from the SQL text, so it checks the name. The value's type must be an
+exhaustive enum whose name is `Direction` or ends in `.Direction`, and the
+value binds as the name of its tag, the way `Statement.bind` binds an enum
+and `getColumn` reads one back. A path such as `Store.Trust` tells two
+enums of one name apart. An enum literal such as `.incoming` carries no
+enum type, so it does not compile there. In `parameters`, the type of such
+a marker is `NamedEnum("Direction")`.
+
 Each call below reads rows as a `T`. A struct reads the columns in order,
 one field for each, and any other type reads the only column. The types are
 those that `Statement.getColumn` reads, and like it they read a column
@@ -452,7 +462,9 @@ timeout, because waiting there could deadlock.
   values, a value of the wrong type for its typed marker, a typed marker for
   a `u64`, a struct field that names no parameter, a field that no column
   can be read into, text the caller may change without an allocator, a
-  numbered parameter that skips a number, and a quote left open.
+  numbered parameter that skips a number, a quote left open, a value of
+  another enum for a marker that names an enum, and an enum literal for
+  one.
 - The check on `examples/`, in `test/examples.zig`, and the build of each
   example and of `test/measure_query.zig`.
 

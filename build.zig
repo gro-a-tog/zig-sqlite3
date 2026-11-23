@@ -121,6 +121,8 @@ pub fn build(b: *std.Build) void {
         .{ .file = "query_read_mutable_text", .message = "a column cannot be read into a []u8 without an allocator, because its text belongs to the statement; readOneAlloc, readAllAlloc and nextAlloc copy it" },
         .{ .file = "query_skipped_parameter", .message = "'SELECT body FROM note WHERE id = ?2' has no marker for parameter 1, which a higher number skips" },
         .{ .file = "query_unclosed_quote", .message = "'SELECT body FROM note WHERE body = 'it''s' opens a ' without closing it" },
+        .{ .file = "query_enum_marker_wrong_enum", .message = "expected an exhaustive enum named Direction for parameter 1 of 'UPDATE note SET direction = ?{Direction}', found query_enum_marker_wrong_enum.Color" },
+        .{ .file = "query_enum_marker_literal", .message = "expected an exhaustive enum named Direction for parameter 1 of 'UPDATE note SET direction = ?{Direction}', found @EnumLiteral()" },
     };
     for (compile_errors) |case| {
         const object = b.addObject(.{

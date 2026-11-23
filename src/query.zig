@@ -76,9 +76,31 @@ pub const Parameter = struct {
     /// when only a bare `?` stands for it.
     name: ?[]const u8 = null,
     /// The type that a typed marker of the parameter names, such as `i64`
-    /// for `?{i64}`, or null when no marker names one.
+    /// for `?{i64}`, or null when no marker names one. A marker that names
+    /// an enum, such as `?{Direction}`, gives `NamedEnum("Direction")`.
     value_type: ?type = null,
 };
+
+/// The type of a parameter whose typed marker names an enum, such as
+/// `?{Direction}`. The compiler cannot reach the enum from the SQL text, so
+/// the marker keeps its name, and a value binds when its type is an
+/// exhaustive enum whose name is `name` or ends in `.` and `name`. The value
+/// binds as the name of its tag, as `Statement.bind` binds an enum and
+/// `Statement.getColumn` reads one back.
+pub fn NamedEnum(comptime name: []const u8) type {
+    return EnumName(name.len, name[0..name.len].*);
+}
+
+/// The type that `NamedEnum` returns, made from the bytes of the name
+/// instead of a slice of them. The compiler tells the calls of a function
+/// apart by their slices, so two markers of one name in the SQL text would
+/// otherwise give two types.
+fn EnumName(comptime len: usize, comptime name: [len]u8) type {
+    return struct {
+        /// The name in the braces, such as "Direction" or "Store.Trust".
+        pub const enum_name: []const u8 = &name;
+    };
+}
 
 /// A statement compiled from the SQL text `source`, which the compiler has
 /// read. Make one with `prepare`, and end it with `finalize`.
@@ -103,6 +125,12 @@ pub const Parameter = struct {
 /// compile, and neither does `?{usize}` on a 64-bit target, where `usize`
 /// is `u64`. Name `?{i64}` instead and cast the value to `i64` first, or
 /// name `?{f64}` for a float.
+///
+/// A typed marker may also name an enum by a name that is none of those
+/// above, as `?{Direction}` or `?{Store.Trust}` do. The value's type must
+/// then be an exhaustive enum whose name is `Direction`, or ends in
+/// `.Direction`, and it binds as the name of its tag. An enum literal such
+/// as `.incoming` carries no enum type, so it does not compile there.
 ///
 /// The compiler reads the text as SQLite's tokenizer does, so it passes over
 /// strings, quoted names and comments. `prepare` checks that SQLite found the
@@ -318,9 +346,12 @@ pub fn Statement(comptime source: []const u8) type {
             if (parameter.value_type) |Expected| {
                 const Value = @TypeOf(value);
                 if (comptime !coerces(Value, Expected)) {
-                    @compileError("expected " ++ @typeName(Expected) ++ " for parameter " ++ describeParameter(parameter, number) ++
+                    @compileError("expected " ++ describeType(Expected) ++ " for parameter " ++ describeParameter(parameter, number) ++
                         " of '" ++ source ++ "', found " ++ @typeName(Value));
                 }
+                // An enum binds as the name of its tag, as `Statement.bind`
+                // binds it.
+                if (comptime namesEnum(Expected)) return statement.bind(number, value);
                 return statement.bind(number, convert(Expected, value));
             }
             return statement.bind(number, value);
@@ -567,6 +598,7 @@ fn describeFailure(diagnostics: ?*Diagnostics, code: sqlite.ResultCode, message:
 /// optional whose child its child coerces to.
 fn coerces(comptime Value: type, comptime Expected: type) bool {
     if (Value == Expected) return true;
+    if (isNamedEnum(Expected)) return isEnumNamed(Value, Expected.enum_name);
     return switch (@typeInfo(Expected)) {
         .optional => |optional| switch (@typeInfo(Value)) {
             .null => true,
@@ -614,6 +646,43 @@ fn isText(comptime T: type) bool {
         },
         .many, .c => false,
     };
+}
+
+/// Whether `T` is the type of a marker that names an enum.
+fn isNamedEnum(comptime T: type) bool {
+    return @typeInfo(T) == .@"struct" and @hasDecl(T, "enum_name") and T == NamedEnum(T.enum_name);
+}
+
+/// Whether `T`, the type of a typed marker, names an enum, which may be
+/// NULL.
+fn namesEnum(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .optional => |optional| isNamedEnum(optional.child),
+        else => isNamedEnum(T),
+    };
+}
+
+/// Whether `T` is an exhaustive enum whose name is `name`, or ends in `.` and
+/// `name`, so that `Direction` names `storage.Direction` and `Store.Trust`
+/// names `storage.Store.Trust`.
+fn isEnumNamed(comptime T: type, comptime name: []const u8) bool {
+    switch (@typeInfo(T)) {
+        .@"enum" => |info| if (info.mode != .exhaustive) return false,
+        else => return false,
+    }
+    const full = @typeName(T);
+    if (std.mem.eql(u8, full, name)) return true;
+    return std.mem.endsWith(u8, full, name) and full[full.len - name.len - 1] == '.';
+}
+
+/// How compile errors name `T`, the type of a typed marker: an enum by the
+/// name in the marker, and any other type by its name in Zig.
+fn describeType(comptime T: type) []const u8 {
+    if (@typeInfo(T) == .optional and isNamedEnum(@typeInfo(T).optional.child)) {
+        return "an exhaustive enum named " ++ @typeInfo(T).optional.child.enum_name ++ ", or null,";
+    }
+    if (isNamedEnum(T)) return "an exhaustive enum named " ++ T.enum_name;
+    return @typeName(T);
 }
 
 fn isOneOf(comptime name: []const u8, comptime names: []const [:0]const u8) bool {
@@ -703,7 +772,7 @@ fn parse(comptime source: []const u8) Parsed {
                         if (parameters[index].value_type) |Earlier| {
                             if (Earlier != T) {
                                 @compileError("'" ++ source ++ "' names two types for the parameter " ++
-                                    describeParameter(parameters[index], index + 1) ++ ", " ++ @typeName(Earlier) ++ " and " ++ @typeName(T));
+                                    describeParameter(parameters[index], index + 1) ++ ", " ++ describeType(Earlier) ++ " and " ++ describeType(T));
                             }
                         }
                         parameters[index].value_type = T;
@@ -816,7 +885,8 @@ fn MarkerType(comptime name: []const u8, comptime source: []const u8) type {
 }
 
 /// The type of `type_name`, a name that zig-sqlite gives a type in the
-/// braces `{marker}` of a typed marker in `source`.
+/// braces `{marker}` of a typed marker in `source`, or `NamedEnum` for a
+/// name that is none of those and names an enum.
 fn NamedType(comptime type_name: []const u8, comptime marker: []const u8, comptime source: []const u8) type {
     const named = [_]struct { []const u8, type }{
         .{ "bool", bool },
@@ -840,8 +910,23 @@ fn NamedType(comptime type_name: []const u8, comptime marker: []const u8, compti
             return @Int(if (type_name[0] == 'i') .signed else .unsigned, bits);
         } else |_| {}
     }
+    if (isNamePath(type_name)) return NamedEnum(type_name);
     @compileError("the typed marker {" ++ marker ++ "} in '" ++ source ++
-        "' names no type that a parameter takes: bool, an integer type, f16, f32, f64, text, []const u8, []u8 or blob, or one of them after ?");
+        "' names no type that a parameter takes: bool, an integer type, f16, f32, f64, text, []const u8, []u8, blob, " ++
+        "the name of an enum, or one of them after ?");
+}
+
+/// Whether `name` is a name in Zig, or names joined by `.`, such as
+/// `Direction` or `Store.Trust`.
+fn isNamePath(comptime name: []const u8) bool {
+    var it = std.mem.splitScalar(u8, name, '.');
+    while (it.next()) |part| {
+        if (part.len == 0 or std.ascii.isDigit(part[0])) return false;
+        for (part) |byte| {
+            if (!std.ascii.isAlphanumeric(byte) and byte != '_') return false;
+        }
+    }
+    return true;
 }
 
 /// Where the quoted string, name or blob that starts at `start` ends. Two
@@ -976,6 +1061,13 @@ test parse {
     try expectParse(db, "SELECT ?, ?1", "SELECT ?, ?1", &.{.{ .name = "?1" }});
     try expectParse(db, "SELECT :a, :a{i64}", "SELECT :a, :a", &.{.{ .name = ":a", .value_type = i64 }});
     try expectParse(db, "SELECT :a$b, @é", "SELECT :a$b, @é", &.{ .{ .name = ":a$b" }, .{ .name = "@é" } });
+
+    // A name that is no type names an enum, also through a path, and one
+    // parameter may name it twice.
+    try expectParse(db, "UPDATE note SET direction = ?{Direction} WHERE id = ?{i64}", "UPDATE note SET direction = ? WHERE id = ?", &.{
+        .{ .value_type = NamedEnum("Direction") }, .{ .value_type = i64 },
+    });
+    try expectParse(db, "SELECT :d{?Store.Trust}, :d{?Store.Trust}", "SELECT :d, :d", &.{.{ .name = ":d", .value_type = ?NamedEnum("Store.Trust") }});
 }
 
 test "prepare fails when SQLite finds other parameters than the compiler" {
@@ -1338,6 +1430,34 @@ test "a typed marker converts its value to its type" {
     try testing.expectEqualStrings("integer", row[3]);
     try testing.expectEqualStrings("text", row[4]);
     try testing.expectEqualStrings("blob", row[5]);
+}
+
+test "a typed marker that names an enum binds the name of its tag" {
+    const db = try openNotes();
+    defer db.close();
+    var diagnostics: Diagnostics = .{};
+    defer diagnostics.deinit();
+    // A struct with an enum inside, as an OMEMO store keeps its trust.
+    const Store = struct {
+        account: i64,
+
+        const Trust = enum { untrusted, verified };
+    };
+
+    const update: Statement("UPDATE note SET direction = :direction{Direction}, body = :trust{?Store.Trust} WHERE id = :id{i64}") = try .prepare(db, .{}, &diagnostics);
+    defer update.finalize();
+    try update.exec(.{ .direction = Direction.incoming, .trust = Store.Trust.verified, .id = 1 }, &diagnostics);
+    const select: Statement("SELECT direction, body FROM note WHERE id = ?{i64}") = try .prepare(db, .{}, &diagnostics);
+    defer select.finalize();
+    const row = (try select.readOne(struct { direction: Direction, body: ?Store.Trust }, .{1}, &diagnostics)).?;
+    try testing.expectEqual(Direction.incoming, row.direction);
+    try testing.expectEqual(@as(?Store.Trust, .verified), row.body);
+
+    // The tag goes in as its name, and null as NULL.
+    try update.exec(.{ .direction = Direction.outgoing, .trust = null, .id = 1 }, &diagnostics);
+    const text = (try select.readOne(struct { direction: []const u8, body: ?[]const u8 }, .{1}, &diagnostics)).?;
+    try testing.expectEqualStrings("outgoing", text.direction);
+    try testing.expectEqual(@as(?[]const u8, null), text.body);
 }
 
 test "a column that does not fit fills the diagnostics" {
