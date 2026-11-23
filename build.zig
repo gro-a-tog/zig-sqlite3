@@ -172,6 +172,23 @@ pub fn build(b: *std.Build) void {
         .root_module = examples_check_mod,
     })).step);
 
+    // A program that times the statements of `sqlite.query` against the bind
+    // and step calls that do the same work. The tests build it, and its own
+    // step runs it, best with -Doptimize=ReleaseFast.
+    const measure_exe = b.addExecutable(.{
+        .name = "measure-query",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/measure_query.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "sqlite", .module = sqlite_mod }},
+        }),
+    });
+    test_step.dependOn(&measure_exe.step);
+    const measure = b.addRunArtifact(measure_exe);
+    measure.has_side_effects = true;
+    b.step("measure-query", "Time sqlite.query against the bind and step calls, per row").dependOn(&measure.step);
+
     // The linter is a package of its own, in lint/, and runs as a child build.
     // This build never compiles zlinter's build script, so a zlinter that lags
     // a newer Zig fails this step and leaves building and testing alone.
