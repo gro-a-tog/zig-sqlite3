@@ -151,6 +151,9 @@ pub fn Statement(comptime source: []const u8) type {
         /// The parameters of `sql`, the first being the one SQLite numbers 1.
         pub const parameters: []const Parameter = parsed.parameters;
 
+        /// How compile errors name a row of the statement.
+        const row_of_source = "a row of '" ++ source ++ "'";
+
         /// Compiles `sql` on the connection `db`, as `Database.prepare` does.
         /// It then checks that SQLite numbers and names the parameters as the
         /// compiler did, and fails with `error.Misuse` when it does not.
@@ -218,7 +221,7 @@ pub fn Statement(comptime source: []const u8) type {
         /// keeps the row, and with it a read transaction. When `T` holds no
         /// text or blob, `readOne` resets the statement before it returns.
         pub fn readOne(self: Self, comptime T: type, values: anytype, diagnostics: ?*Diagnostics) ReadError!?T {
-            comptime checkRow(T, .view);
+            comptime checkRow(T, .view, "readOne", row_of_source);
             try self.bindValues(values);
             if (!try self.statement.step(diagnostics)) return null;
             const row = readRow(T, self.statement, diagnostics) catch |err| {
@@ -245,7 +248,7 @@ pub fn Statement(comptime source: []const u8) type {
             values: anytype,
             diagnostics: ?*Diagnostics,
         ) ReadError!?T {
-            comptime checkRow(T, .copy);
+            comptime checkRow(T, .copy, "readOneAlloc", row_of_source);
             try self.bindValues(values);
             defer self.statement.reset();
             if (!try self.statement.step(diagnostics)) return null;
@@ -266,7 +269,7 @@ pub fn Statement(comptime source: []const u8) type {
             values: anytype,
             diagnostics: ?*Diagnostics,
         ) ReadError![]T {
-            comptime checkRow(T, .copy);
+            comptime checkRow(T, .copy, "readAllAlloc", row_of_source);
             try self.bindValues(values);
             var rows: std.ArrayList(T) = .empty;
             errdefer {
@@ -287,7 +290,7 @@ pub fn Statement(comptime source: []const u8) type {
         /// first. The iterator belongs to the statement, and the next run of
         /// the statement ends it.
         pub fn iterate(self: Self, comptime T: type, values: anytype) Error!Iterator(T) {
-            comptime checkRow(T, .copy);
+            comptime checkRow(T, .copy, "iterate", row_of_source);
             try self.bindValues(values);
             return .{ .statement = self.statement };
         }
@@ -374,7 +377,7 @@ pub fn Iterator(comptime T: type) type {
         /// The next row, or null after the last. Its text and blobs belong to
         /// the statement and stay valid until the next call.
         pub fn next(it: *Self, diagnostics: ?*Diagnostics) ReadError!?T {
-            comptime checkRow(T, .view);
+            comptime checkRow(T, .view, "Iterator.next", row);
             if (!try it.step(diagnostics)) return null;
             return try readRow(T, it.statement, diagnostics);
         }
@@ -384,10 +387,14 @@ pub fn Iterator(comptime T: type) type {
         /// A `[]u8` field is a copy the caller may wipe, as in
         /// `Statement.readOneAlloc`.
         pub fn nextAlloc(it: *Self, allocator: Allocator, diagnostics: ?*Diagnostics) ReadError!?T {
-            comptime checkRow(T, .copy);
+            comptime checkRow(T, .copy, "Iterator.nextAlloc", row);
             if (!try it.step(diagnostics)) return null;
             return try readRowAlloc(T, it.statement, allocator, diagnostics);
         }
+
+        /// How compile errors name a row. An iterator does not know the SQL
+        /// text of its statement, so they name the type of a row of fields.
+        const row = if (isRow(T)) "a row of " ++ @typeName(T) else "a row";
 
         fn step(it: *Self, diagnostics: ?*Diagnostics) Error!bool {
             if (it.is_done) return false;
@@ -407,26 +414,35 @@ fn isRow(comptime T: type) bool {
     return @typeInfo(T) == .@"struct" and T != sqlite.Blob;
 }
 
-/// Fails to compile unless every column of a row read as a `T` can be read.
-fn checkRow(comptime T: type, comptime ownership: Ownership) void {
-    if (!isRow(T)) return checkValue(T, ownership, "");
+/// Fails to compile unless the function `call` can read every column of
+/// `row` as a `T`. The errors name the function, the row and the field, as
+/// in "a row of 'SELECT id FROM note'", because Zig reports them here and
+/// only the reference trace leads to the caller.
+fn checkRow(comptime T: type, comptime ownership: Ownership, comptime call: []const u8, comptime row: []const u8) void {
+    if (!isRow(T)) return checkValue(T, ownership, call, row, null);
     const info = @typeInfo(T).@"struct";
-    for (info.field_names, info.field_types) |name, Field| checkValue(Field, ownership, " for the field '" ++ name ++ "'");
+    for (info.field_names, info.field_types) |name, Field| checkValue(Field, ownership, call, row, name);
 }
 
-fn checkValue(comptime T: type, comptime ownership: Ownership, comptime context: []const u8) void {
+fn checkValue(comptime T: type, comptime ownership: Ownership, comptime call: []const u8, comptime row: []const u8, comptime field: ?[]const u8) void {
     switch (@typeInfo(T)) {
-        .optional => |optional| return checkValue(optional.child, ownership, context),
+        .optional => |optional| return checkValue(optional.child, ownership, call, row, field),
         .bool, .int, .float, .@"enum" => return,
         .@"struct" => if (T == sqlite.Blob) return,
         .pointer => |pointer| if (pointer.size == .slice and pointer.child == u8 and (pointer.sentinel() orelse 0) == 0) {
             if (ownership == .copy or pointer.attrs.@"const") return;
-            @compileError("a column cannot be read into a " ++ @typeName(T) ++ context ++
-                " without an allocator, because its text belongs to the statement; readOneAlloc, readAllAlloc and nextAlloc copy it");
+            const because = ", because the bytes of a column belong to the statement; readOneAlloc, readAllAlloc and nextAlloc copy them";
+            if (field) |name| {
+                @compileError("the field '" ++ name ++ "' of " ++ row ++ " is a " ++ @typeName(T) ++ ", which " ++ call ++ " cannot fill" ++ because);
+            }
+            @compileError(call ++ " cannot read " ++ row ++ " into a " ++ @typeName(T) ++ because);
         },
         else => {},
     }
-    @compileError("a column cannot be read into a " ++ @typeName(T) ++ context);
+    if (field) |name| {
+        @compileError("the field '" ++ name ++ "' of " ++ row ++ " is a " ++ @typeName(T) ++ ", which no column can be read into");
+    }
+    @compileError(row ++ " cannot be read into a " ++ @typeName(T));
 }
 
 /// Whether a `T` read without an allocator holds text or a blob that belongs

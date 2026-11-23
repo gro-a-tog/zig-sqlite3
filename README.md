@@ -356,6 +356,17 @@ block in safe builds may be left out of a ReleaseFast build. A `[]const u8`
 or `sqlite.Blob` copy is freed without a wipe, and the copy of a value that
 SQLite itself keeps is SQLite's to manage.
 
+A compile error of `sqlite.query` points into `src/query.zig`, because Zig
+reports a `@compileError` where it is written, as it does for the format
+errors of `std.Io.Writer.print`. The message names the SQL text and the
+parameter or the field it is about, and the function, such as `readOne`.
+Under `referenced by:`, Zig lists the calls that led to the error, but only
+the first two unless told otherwise, and both may be inside `sqlite.query`
+or inside a wrapper of yours. `zig build -freference-trace` lists all of
+them, down to the line in your code that made the call. An error that
+`Statement.bind` gives for a parameter without a typed marker names the
+type it cannot bind but not the statement, and the trace leads to it too.
+
 `zig build measure-query -Doptimize=ReleaseFast` times inserts, a scan and
 lookups by key both ways. The statements of `sqlite.query` and the bind and
 step calls that do the same work take the same time per row, within the
@@ -468,10 +479,11 @@ timeout, because waiting there could deadlock.
   data passed by value. For `sqlite.query` they are too few values, too many
   values, a value of the wrong type for its typed marker, a typed marker for
   a `u64`, a struct field that names no parameter, a field that no column
-  can be read into, text the caller may change without an allocator, a
-  numbered parameter that skips a number, a quote left open, a value of
-  another enum for a marker that names an enum, an enum literal for one,
-  and SQL text that holds two statements.
+  can be read into, text the caller may change without an allocator, from
+  `readOne` and from `Iterator.next`, a numbered parameter that skips a
+  number, a quote left open, a value of another enum for a marker that
+  names an enum, an enum literal for one, and SQL text that holds two
+  statements.
 - The check on `examples/`, in `test/examples.zig`, and the build of each
   example and of `test/measure_query.zig`.
 
