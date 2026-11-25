@@ -325,6 +325,10 @@ pub fn Statement(comptime source: []const u8) type {
         /// Fails to compile unless every parameter has a name, every name
         /// has a field in `field_names`, and every field names a parameter.
         fn checkFields(comptime field_names: []const [:0]const u8) void {
+            // Each loop compares every name with every other, and a
+            // comparison takes as many branches as the shorter name has
+            // bytes, which `source` holds all of.
+            @setEvalBranchQuota(1000 + 2 * (parameters.len + field_names.len + 1) * source.len);
             for (parameters, 1..) |parameter, number| {
                 const name = parameter.name orelse "?";
                 if (name[0] == '?') {
@@ -1255,6 +1259,45 @@ test "exec binds a tuple by position and a struct by name" {
     const twelve = (try select.readOne(Row, .{12}, &diagnostics)).?;
     try testing.expectEqualStrings("!!", twelve.body);
     try testing.expectEqual(@as(?f64, 12.5), twelve.weight);
+}
+
+test "exec binds a struct with many fields by name" {
+    const db = try openNotes();
+    defer db.close();
+    var diagnostics: Diagnostics = .{};
+    defer diagnostics.deinit();
+
+    // Twenty named parameters, as many as an insert into a wide table has.
+    const wide: Statement(
+        \\SELECT :first_value + :second_value + :third_value + :fourth_value + :fifth_value
+        \\    + :sixth_value + :seventh_value + :eighth_value + :ninth_value + :tenth_value
+        \\    + :eleventh_value + :twelfth_value + :thirteenth_value + :fourteenth_value + :fifteenth_value
+        \\    + :sixteenth_value + :seventeenth_value + :eighteenth_value + :nineteenth_value + :twentieth_value
+    ) = try .prepare(db, .{}, &diagnostics);
+    defer wide.finalize();
+    const sum = try wide.readOne(i64, .{
+        .first_value = 1,
+        .second_value = 2,
+        .third_value = 3,
+        .fourth_value = 4,
+        .fifth_value = 5,
+        .sixth_value = 6,
+        .seventh_value = 7,
+        .eighth_value = 8,
+        .ninth_value = 9,
+        .tenth_value = 10,
+        .eleventh_value = 11,
+        .twelfth_value = 12,
+        .thirteenth_value = 13,
+        .fourteenth_value = 14,
+        .fifteenth_value = 15,
+        .sixteenth_value = 16,
+        .seventeenth_value = 17,
+        .eighteenth_value = 18,
+        .nineteenth_value = 19,
+        .twentieth_value = 20,
+    }, &diagnostics);
+    try testing.expectEqual(@as(?i64, 210), sum);
 }
 
 test "exec runs a statement that returns rows to its end" {
