@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 const std = @import("std");
+const Translator = @import("translate_c").Translator;
 
 /// The compile-time options that choose what SQLite does. README.md says
 /// why each one is here.
@@ -65,13 +66,14 @@ pub fn build(b: *std.Build) void {
     lib.installHeader(upstream.path("sqlite3.h"), "sqlite3.h");
     b.installArtifact(lib);
 
-    // The raw layer: sqlite3.h translated to Zig.
-    const translate = b.addTranslateC(.{
-        .root_source_file = upstream.path("sqlite3.h"),
+    // The raw layer: sqlite3.h translated to Zig by the translate-c package,
+    // which took over from the build system's own translation.
+    const translated: Translator = .init(b, b.dependency("translate_c", .{}), .{
+        .c_source_file = upstream.path("sqlite3.h"),
         .target = target,
         .optimize = optimize,
     });
-    const c_mod = translate.createModule();
+    const c_mod = translated.mod;
 
     // The Zig layer, which is what callers import.
     const sqlite_mod = b.addModule("sqlite", .{
@@ -209,7 +211,7 @@ fn exampleNames(b: *std.Build) []const []const u8 {
     const graph = b.graph;
     const io = graph.io;
     b.dependOnDirectoryContents(b.path("examples"));
-    var dir = b.root.openDir(io, "examples", .{ .iterate = true }) catch |err|
+    var dir = b.package.root.openDir(io, "examples", .{ .iterate = true }) catch |err|
         std.debug.panic("cannot open the examples directory: {t}", .{err});
     defer dir.close(io);
 

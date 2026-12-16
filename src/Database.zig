@@ -715,7 +715,7 @@ test "WAL: checkpoints, the automatic checkpoint and the hook" {
         is_failing: bool = false,
 
         fn onCommit(_: Database, schema: [:0]const u8, frames: u32, recorder: *@This()) Error!void {
-            std.debug.assert(std.mem.eql(u8, schema, "main"));
+            std.lang.assert(std.mem.eql(u8, schema, "main"));
             recorder.commits += 1;
             recorder.frames = frames;
             if (recorder.is_failing) return error.ReadOnly;

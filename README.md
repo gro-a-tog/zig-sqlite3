@@ -111,8 +111,10 @@ be linked.
 
 ## The layers
 
-`sqlite.c` is the raw layer: `sqlite3.h` of the pinned commit, translated by
-`zig translate-c` during the build. Nobody copies a C declaration by hand.
+`sqlite.c` is the raw layer: `sqlite3.h` of the pinned commit, translated
+during the build by the translate-c package of `gro/translate-c`, which took
+over from the build system's own translation on Zig master. Nobody copies a
+C declaration by hand.
 
 Everything else in the module is the Zig layer, and it is what callers use.
 `examples/` may use nothing else. `zig build test` fails if an example
@@ -489,10 +491,10 @@ timeout, because waiting there could deadlock.
 
 ## Moving to a new SQLite release
 
-`build.zig.zon` pins one commit of `gro-a-tog/sqlite`. An update changes
+`build.zig.zon` pins one commit of `gro/sqlite`. An update changes
 that commit, and the tests say what else has to change.
 
-1. Take the new release into `gro-a-tog/sqlite`, as its README says.
+1. Take the new release into `gro/sqlite`, as its README says.
 2. Change the pin:
 
        zig fetch --save=sqlite git+https://github.com/gro-a-tog/sqlite#<commit>

@@ -4,8 +4,8 @@
     .fingerprint = 0xbba49404a172e04d, // Changing this has security and trust implications.
     .dependencies = .{
         .zlinter = .{
-            .url = "git+https://github.com/gro-a-tog/zlinter#4fea854e1a621e249c6482062974e6f66b9b9822",
-            .hash = "zlinter-0.0.1-OjQ08WNvFgB5fOP70E6pszTUoDWx6eHGdovHSGSvxKxI",
+            .url = "git+https://github.com/gro-a-tog/zlinter#5e32708fac348ed526a93b6b81065af33f92d65f",
+            .hash = "zlinter-0.0.1-OjQ08W5rFgBOPLYn0RrtxTi0dU-qsSFK8KTBMQ1LTcFL",
         },
     },
     .paths = .{

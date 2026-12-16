@@ -4,8 +4,12 @@
     .fingerprint = 0xb8bb8682d25dc83e, // Changing this has security and trust implications.
     .dependencies = .{
         .sqlite = .{
-            .url = "git+https://github.com/gro-a-tog/sqlite#ec6058f53b47ff705a6a1f6a64a5da91e607065f",
+            .url = "git+https://github.com/gro-a-tog/sqlite#1d36aaef2dcac41d750d16ac8280a5ad82b80ab3",
             .hash = "sqlite-3.54.1-jkLpo-dwnQBh0X4ZvI15Fwbkf1Qdo1stGyw7Q_UhCzu7",
+        },
+        .translate_c = .{
+            .url = "git+https://github.com/gro-a-tog/translate-c#bf824603bc25a9879913ab1d2571c3dd8053bad0",
+            .hash = "translate_c-3.0.0-dev.2-Q_BUWqN_BwAf71eh0P1I1HW7KAgvCTwTjwbl4-oKQLdc",
         },
     },
     .paths = .{

@@ -212,7 +212,7 @@ pub fn getDataCount(statement: Statement) usize {
 /// The name of the column at `index`: its AS name, or a name SQLite makes
 /// up. Wraps `sqlite3_column_name`.
 pub fn getColumnName(statement: Statement, index: usize) error{OutOfMemory}![:0]const u8 {
-    std.debug.assert(index < statement.getColumnCount());
+    std.lang.assert(index < statement.getColumnCount());
     return convert.span(c.sqlite3_column_name(statement.handle, @intCast(index))) orelse error.OutOfMemory;
 }
 
@@ -220,7 +220,7 @@ pub fn getColumnName(statement: Statement, index: usize) error{OutOfMemory}![:0]
 /// "INTEGER", or null when the column is an expression. Wraps
 /// `sqlite3_column_decltype`.
 pub fn getColumnDeclaredType(statement: Statement, index: usize) ?[:0]const u8 {
-    std.debug.assert(index < statement.getColumnCount());
+    std.lang.assert(index < statement.getColumnCount());
     return convert.span(c.sqlite3_column_decltype(statement.handle, @intCast(index)));
 }
 
@@ -228,21 +228,21 @@ pub fn getColumnDeclaredType(statement: Statement, index: usize) ?[:0]const u8 {
 /// Read it before a getter that converts the value, such as
 /// `getColumnText` on an integer. Wraps `sqlite3_column_type`.
 pub fn getColumnType(statement: Statement, index: usize) sqlite.Datatype {
-    std.debug.assert(index < statement.getDataCount());
+    std.lang.assert(index < statement.getDataCount());
     return @fromBackingInt(c.sqlite3_column_type(statement.handle, @intCast(index)));
 }
 
 /// The value in the column at `index` as an integer. SQLite converts
 /// another datatype, and NULL is 0. Wraps `sqlite3_column_int64`.
 pub fn getColumnInt(statement: Statement, index: usize) i64 {
-    std.debug.assert(index < statement.getDataCount());
+    std.lang.assert(index < statement.getDataCount());
     return c.sqlite3_column_int64(statement.handle, @intCast(index));
 }
 
 /// The value in the column at `index` as a floating-point number. SQLite
 /// converts another datatype, and NULL is 0. Wraps `sqlite3_column_double`.
 pub fn getColumnFloat(statement: Statement, index: usize) f64 {
-    std.debug.assert(index < statement.getDataCount());
+    std.lang.assert(index < statement.getDataCount());
     return c.sqlite3_column_double(statement.handle, @intCast(index));
 }
 
@@ -250,7 +250,7 @@ pub fn getColumnFloat(statement: Statement, index: usize) f64 {
 /// converts an integer, a number or a blob to text. Wraps
 /// `sqlite3_column_text`, and reads the length with `sqlite3_column_bytes`.
 pub fn getColumnText(statement: Statement, index: usize) error{OutOfMemory}!?[:0]const u8 {
-    std.debug.assert(index < statement.getDataCount());
+    std.lang.assert(index < statement.getDataCount());
     const n: c_int = @intCast(index);
     const text = c.sqlite3_column_text(statement.handle, n);
     if (text == null) {
@@ -265,7 +265,7 @@ pub fn getColumnText(statement: Statement, index: usize) error{OutOfMemory}!?[:0
 /// converts an integer or a number to its text. Wraps
 /// `sqlite3_column_blob`. Wraps `sqlite3_column_bytes` for the length.
 pub fn getColumnBlob(statement: Statement, index: usize) error{OutOfMemory}!?[]const u8 {
-    std.debug.assert(index < statement.getDataCount());
+    std.lang.assert(index < statement.getDataCount());
     const n: c_int = @intCast(index);
     if (c.sqlite3_column_type(statement.handle, n) == c.SQLITE_NULL) return null;
     const blob = c.sqlite3_column_blob(statement.handle, n);

@@ -16,7 +16,8 @@ const zlinter = @import("zlinter");
 
 pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Test the project's own rules");
-    const zlinter_module = b.dependency("zlinter", .{}).module("zlinter");
+    const zlinter_dependency = b.dependency("zlinter", .{});
+    const zlinter_module = zlinter_dependency.module("zlinter");
     for ([_][]const u8{ "no_name_prefix", "no_unapproved_vtable" }) |name| {
         const rule_tests = b.addTest(.{
             .name = name,
@@ -29,7 +30,7 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&b.addRunArtifact(rule_tests).step);
     }
 
-    var builder = zlinter.builder(b, .{});
+    var builder = zlinter.builder(b, .{ .dependency = zlinter_dependency });
 
     // Names. std has no limit on the length of a name, so those checks are off.
     builder.addRule(.{ .builtin = .declaration_naming }, .{

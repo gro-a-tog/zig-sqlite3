@@ -104,7 +104,7 @@ new case too. Before and after a change to how it binds or reads, run
 
 ## Upstream's C is read-only
 
-`build.zig.zon` pins one commit of `gro-a-tog/sqlite`, which holds the
+`build.zig.zon` pins one commit of `gro/sqlite`, which holds the
 amalgamation of one release as sqlite.org published it. The build compiles
 that file as it is. A compile-time option belongs in `build.zig` with its
 reason in `README.md`. When a change to the C file looks unavoidable, stop
@@ -112,8 +112,9 @@ and tell the user.
 
 ## Dependencies live on the forge
 
-The copy of SQLite is the only dependency. Ask the user before adding
-another. An approved one is hosted on `github.com` first, and
+The copy of SQLite and translate-c, which translates `sqlite3.h` since Zig
+master's build system no longer does, are the only dependencies. Ask the
+user before adding another. An approved one is hosted on `github.com` first, and
 `build.zig.zon` points at it by commit. The forge is Forgejo, so use `tea`
 where a workflow says `gh`.
 
