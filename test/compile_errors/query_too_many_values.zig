@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 
 //! A checked statement takes no value that no parameter of its SQL text
 //! stands for.

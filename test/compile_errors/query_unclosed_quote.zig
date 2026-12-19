@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 
 //! The compiler reads SQL text as SQLite's tokenizer does, so a quote left
 //! open does not compile.

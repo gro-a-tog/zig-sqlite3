@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 
 //! A typed marker that names an enum takes a value of an enum of that name,
 //! and of no other enum.

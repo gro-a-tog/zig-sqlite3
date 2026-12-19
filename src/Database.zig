@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 
 //! A connection to a database. `sqlite3`. A `Database` is one pointer wide,
 //! and every copy names the same connection. SQLite is compiled in serialized

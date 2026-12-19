@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 
 //! A typed marker names a type that `Statement.bind` binds, and an integer
 //! column holds an `i64`.

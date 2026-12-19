@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 
 //! A numbered parameter may not skip a number, because no value would reach
 //! the parameter it skips and SQLite would bind NULL to it.

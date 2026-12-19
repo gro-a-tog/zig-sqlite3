@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 
 //! A compiled SQL statement. `sqlite3_stmt`. `Database.prepare` makes one. A
 //! `Statement` is one pointer wide, every copy names the same statement, and

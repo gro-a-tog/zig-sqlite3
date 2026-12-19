@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 
 //! Keeps notes in an SQLite database, as `notes.zig` does, with statements
 //! whose SQL text the compiler checks. Adds each note to the database in the

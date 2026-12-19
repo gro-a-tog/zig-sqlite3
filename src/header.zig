@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 
 //! Reads the declarations out of the text of `sqlite3.h` for `upstream.zig`.
 //! It knows only the shapes `sqlite3.h` uses: a `#define`, a `typedef`, a

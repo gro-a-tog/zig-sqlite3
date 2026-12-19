@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 
 //! An enum literal carries no enum type, so a typed marker that names an
 //! enum cannot check it, and it does not compile there.

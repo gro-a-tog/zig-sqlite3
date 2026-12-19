@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 
 //! A struct of values binds by name, so a field whose name is misspelled
 //! leaves its parameter without a value.

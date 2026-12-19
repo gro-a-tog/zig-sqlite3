@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 
 //! Times the statements of `sqlite.query` against the calls of the bindings
 //! that do the same work, taking turns, and prints the median time per row of

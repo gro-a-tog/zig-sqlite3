@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 
 //! Zig bindings for SQLite. `c` is `sqlite3.h` as `zig translate-c` reads it;
 //! the rest is the Zig layer: one method for each C function, named as std

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 
 //! An integer column holds an `i64`, so a `u64` must be cast before it is
 //! bound.

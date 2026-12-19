@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 
 //! A checked statement compiles one statement, so SQL text that holds two
 //! does not compile. Database.exec runs a script of several.

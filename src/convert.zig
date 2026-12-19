@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 
 //! Conversions between the types of the raw layer and the types the Zig
 //! layer shows its callers. Nothing here is part of the public API.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 
 //! Flags a hand-built interface: a struct declared as `VTable`, and a struct
 //! field named `vtable`.

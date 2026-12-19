@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 
 //! What SQLite said about a failure. A function that SQLite explains its
 //! failures for takes a `?*Diagnostics` last and fills it when it fails, each

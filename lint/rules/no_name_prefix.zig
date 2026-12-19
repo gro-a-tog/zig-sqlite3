@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 
 //! Flags a declaration whose name starts with the name of a language or a
 //! module, such as `zigUpcastClass` or `gtk_window_title`.

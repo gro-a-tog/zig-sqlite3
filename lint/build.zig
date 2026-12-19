@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 
 //! Builds the linter and runs it over the library, one directory up. It is a
 //! package of its own so that a zlinter that lags a newer Zig fails only

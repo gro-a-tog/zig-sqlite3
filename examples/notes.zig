@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 
 //! Keeps notes in an SQLite database: adds each note to the database in the
 //! file, creating the file when it does not exist, then prints every note

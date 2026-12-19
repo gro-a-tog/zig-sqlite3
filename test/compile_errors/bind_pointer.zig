@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 
 //! `Statement.bind` binds values, not pointers to them, unless the pointer
 //! is text.

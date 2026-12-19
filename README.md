@@ -74,10 +74,9 @@ pub fn main() !void {
 neither does `insert.exec(.{42})`. `examples/notes.zig` and
 `examples/checked_notes.zig` are the two programs in full.
 
-Licensed under the GNU General Public License, version 3 or later. See
-[LICENSE](LICENSE). SQLite itself is in the public domain. Parts of
-`src/query.zig` come from zig-sqlite under the MIT license, as "What comes
-from zig-sqlite" says.
+Licensed under the MIT license. See [LICENSE](LICENSE). SQLite itself is
+in the public domain. Parts of `src/query.zig` come from zig-sqlite, also
+under the MIT license, as "What comes from zig-sqlite" says.
 
 ## Depend on it
 
@@ -401,11 +400,9 @@ bindings, and it follows this README where zig-sqlite differs.
 - The compiler reads comments and numbered parameters as SQLite does, and
   `prepare` checks the result against SQLite.
 
-zig-sqlite is under the MIT license, and zig-sqlite3 is under the GNU General
-Public License, version 3 or later. The MIT license lets its code become part
-of a work under the GPL as long as its copyright and permission notice stay
-with the code. `src/query.zig` begins with that notice, and zig-sqlite3 as a whole
-stays under GPL-3.0-or-later.
+zig-sqlite and zig-sqlite3 are both under the MIT license. `src/query.zig`
+begins with zig-sqlite's copyright and permission notice, as that license
+asks.
 
 ## How SQLite is compiled
 

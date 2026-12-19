@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 
 //! A row reads each column into a value that a column can hold, and no
 //! column holds a pointer to an integer.

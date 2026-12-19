@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 
 //! A busy handler says whether to retry with a `BusyResult`, not a `bool`.
 

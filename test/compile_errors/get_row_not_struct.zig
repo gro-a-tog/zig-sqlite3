@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 
 //! `Statement.getRow` reads a row into a struct. `getColumn` reads one value.
 

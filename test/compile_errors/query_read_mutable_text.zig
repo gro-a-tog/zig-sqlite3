@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 
 //! Text that `readOne` reads belongs to the statement, so the caller cannot
 //! get it as bytes it may change. `readOneAlloc` gives a copy.

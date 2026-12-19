@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 
 //! Checks typed Zig handlers at compile time, so that each can be wrapped
 //! into the C callback SQLite calls. In place of C's `void *userdata`, a

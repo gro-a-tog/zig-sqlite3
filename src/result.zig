@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 
 //! Turns what a C function returned into an error, and fills `Diagnostics`
 //! with what SQLite said about it. Nothing here is part of the public API.

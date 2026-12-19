@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later AND MIT
+// SPDX-License-Identifier: MIT
 //
 // Parts of this file are ported from zig-sqlite by Vincent Rischmann,
 // https://github.com/vrischmann/zig-sqlite: the syntax of typed markers and

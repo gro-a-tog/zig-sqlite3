@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 
 //! An account of every declaration in `sqlite3.h` and what stands for it in
 //! Zig. The tests fail where the pinned header, the compiled library and this

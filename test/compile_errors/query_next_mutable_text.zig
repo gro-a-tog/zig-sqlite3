@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 
 //! Text that `Iterator.next` reads belongs to the statement, so a row cannot
 //! hold it as bytes the caller may change. `nextAlloc` gives a copy.

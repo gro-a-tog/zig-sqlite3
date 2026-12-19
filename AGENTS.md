@@ -132,8 +132,9 @@ it.
 
 ## License
 
-The project is GPL-3.0-or-later. Each source file starts with the SPDX line.
-A file with code from zig-sqlite says `GPL-3.0-or-later AND MIT`.
+The project is MIT. Each source file starts with the SPDX line. A file with
+code from zig-sqlite also keeps zig-sqlite's copyright and permission
+notice, as `src/query.zig` does.
 
 ## Proof
 

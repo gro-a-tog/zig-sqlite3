@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 
 //! Checks that the programs under `examples/` use only the Zig layer. The
 //! examples stand for calling code, so a hit is a hole in the layer, not in
