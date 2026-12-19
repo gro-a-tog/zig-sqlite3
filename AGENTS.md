@@ -120,13 +120,12 @@ that file as it is. A compile-time option belongs in `build.zig` with its
 reason in `README.md`. When a change to the C file looks unavoidable, stop
 and tell the user.
 
-## Dependencies live on the forge
+## Dependencies live on GitHub
 
 The copy of SQLite and translate-c, which translates `sqlite3.h` since Zig
 master's build system no longer does, are the only dependencies. Ask the
-user before adding another. An approved one is hosted on `github.com` first, and
-`build.zig.zon` points at it by commit. The forge is Forgejo, so use `tea`
-where a workflow says `gh`.
+user before adding another. An approved one is hosted under
+`github.com/gro-a-tog` first, and `build.zig.zon` points at it by commit.
 
 Programs pin commits of `master`, so never rewrite it or force a push to
 it.
