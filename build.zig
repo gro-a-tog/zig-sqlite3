@@ -3,8 +3,8 @@
 const std = @import("std");
 const Translator = @import("translate_c").Translator;
 
-/// The compile-time options that choose what SQLite does. README.md says
-/// why each one is here.
+/// The compile-time options that choose what SQLite does. docs/compiling.md
+/// says why each one is here.
 const library_options = [_][]const u8{
     // SQLite's default, stated: several threads may use SQLite, and a
     // connection has a mutex unless it opens without one.

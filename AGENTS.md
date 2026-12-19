@@ -1,8 +1,10 @@
 # Working in this repository
 
 Zig bindings for SQLite, the embedded SQL database engine. `README.md` has
-the build commands, the rules the Zig layer follows, how Zig names follow C
-names, the compile-time options, and the procedure for a new SQLite release.
+what a user needs and the build commands. `docs/design.md` has the rules the
+Zig layer follows and how Zig names follow C names, `docs/compiling.md` the
+compile-time options, and `docs/upgrading.md` the procedure for a new SQLite
+release.
 This file holds the rules the code cannot tell you.
 
 ## Zig master is the only Zig
@@ -46,7 +48,7 @@ them.
 
 Write Zig the way std is written. Other projects depend on this library, so
 it assumes nothing about any one of them. For every idiom, find how the
-installed std does the same thing and do it that way. `README.md` has a table
+installed std does the same thing and do it that way. `docs/design.md` has a table
 of the std files the current code follows. Add a row when you add an idiom.
 
 - Use std's own interfaces where they fit: `std.mem.Allocator` for memory, a
@@ -68,7 +70,7 @@ Neither gives way to the other.
 
 The bindings are idiomatic Zig with strong types. Calling code holds no
 pointer to a C object and never writes a pointer cast. The section "How the
-Zig layer is written" in `README.md` lists the rules, and
+Zig layer is written" in `docs/design.md` lists the rules, and
 `test/examples.zig` enforces the result on `examples/`.
 
 The bindings follow upstream C. There is one Zig function for each C
@@ -76,7 +78,7 @@ function they bind. Its name is the one std would give it: verb first
 (`sqlite3_wal_checkpoint_v2` is `Database.checkpointWal`), a constructor on
 the type it makes (`sqlite3_open_v2` is `Database.open`), no abbreviations
 std would not use. Find the closest std precedent for each name. The section
-"How a Zig name relates to its C name" in `README.md` records the
+"How a Zig name relates to its C name" in `docs/design.md` records the
 conventions and the choices already made.
 
 Its doc comment says "Wraps" and the C name, which is how a C programmer
@@ -104,7 +106,7 @@ takes code from zig-sqlite.
 Its function names follow std as the rest of the bindings do, verb first,
 even where zig-sqlite chose other names. zig-sqlite's `one`, `oneAlloc`,
 `all` and `iterator` are `readOne`, `readOneAlloc`, `readAllAlloc` and
-`iterate` here, and the iterator keeps std's `next`. `README.md` names the
+`iterate` here, and the iterator keeps std's `next`. `docs/design.md` names the
 std functions that each name follows.
 
 Its parser follows SQLite's tokenizer, and `prepare` checks the parser
@@ -114,10 +116,10 @@ new case too. Before and after a change to how it binds or reads, run
 
 ## Upstream's C is read-only
 
-`build.zig.zon` pins one commit of `gro/sqlite`, which holds the
+`build.zig.zon` pins one commit of `gro-a-tog/sqlite`, which holds the
 amalgamation of one release as sqlite.org published it. The build compiles
 that file as it is. A compile-time option belongs in `build.zig` with its
-reason in `README.md`. When a change to the C file looks unavoidable, stop
+reason in `docs/compiling.md`. When a change to the C file looks unavoidable, stop
 and tell the user.
 
 ## Dependencies live on GitHub

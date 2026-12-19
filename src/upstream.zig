@@ -40,7 +40,7 @@ pub const Disposition = union(enum) {
 };
 
 /// A part of SQLite that the build leaves out, and the compile-time option
-/// that decides it. README.md says why for each one.
+/// that decides it. docs/compiling.md lists them.
 pub const Feature = enum {
     /// `SQLITE_OMIT_LOAD_EXTENSION`: loading shared libraries.
     load_extension,
