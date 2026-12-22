@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Checks that the programs under `examples/` use only the Zig layer.
-//!
-//! The Zig layer exists so that calling code holds no pointer to a C object
-//! and never casts one. The examples are that calling code, so anything
-//! below found in one of them is a hole in the layer, not in the example.
+//! Checks that the programs under `examples/` use only the Zig layer. The
+//! examples stand for calling code, so a hit is a hole in the layer, not in
+//! the example.
 
 const std = @import("std");
 const build_options = @import("build_options");

@@ -3,14 +3,10 @@
 //! Reads the declarations out of the text of `sqlite3.h`, so that
 //! `upstream.zig` can compare them with its account of the header.
 //!
-//! This is not a C parser. It knows the shapes `sqlite3.h` uses: a
-//! `#define`, a `typedef`, a `struct` definition, a function prototype and
-//! the declaration of a variable. Anything else is an error, so a new shape
-//! upstream is noticed instead of skipped.
-//!
-//! The scanner reads every branch of every `#if`, because the account names
-//! each declaration the header can make, whichever branch makes it. Two
-//! branches that declare one name in two ways give two declarations.
+//! It knows only the shapes `sqlite3.h` uses: a `#define`, a `typedef`, a
+//! `struct` definition, a function prototype and a variable. Any other shape
+//! is an error, so a new one upstream is noticed. Every branch of every `#if`
+//! is read, so one name declared two ways gives two declarations.
 
 const std = @import("std");
 

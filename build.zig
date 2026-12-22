@@ -6,8 +6,8 @@ const Translator = @import("translate_c").Translator;
 /// The compile-time options that choose what SQLite does. README.md says
 /// why each one is here.
 const library_options = [_][]const u8{
-    // Several threads may use SQLite, and a connection has a mutex unless it
-    // opens without one. This is SQLite's default, stated.
+    // SQLite's default, stated: several threads may use SQLite, and a
+    // connection has a mutex unless it opens without one.
     "-DSQLITE_THREADSAFE=1",
     // A double-quoted word is an identifier and never a string.
     "-DSQLITE_DQS=0",
@@ -47,7 +47,6 @@ pub fn build(b: *std.Build) void {
 
     const upstream = b.dependency("sqlite", .{});
 
-    // SQLite itself, compiled from the pinned commit of the copy.
     var flags: std.ArrayList([]const u8) = .empty;
     flags.appendSlice(b.allocator, &library_options) catch @panic("OOM");
     if (target.result.os.tag == .linux) flags.appendSlice(b.allocator, &linux_options) catch @panic("OOM");
@@ -66,8 +65,7 @@ pub fn build(b: *std.Build) void {
     lib.installHeader(upstream.path("sqlite3.h"), "sqlite3.h");
     b.installArtifact(lib);
 
-    // The raw layer: sqlite3.h translated to Zig by the translate-c package,
-    // which took over from the build system's own translation.
+    // The raw layer: sqlite3.h translated to Zig.
     const translated: Translator = .init(b, b.dependency("translate_c", .{}), .{
         .c_source_file = upstream.path("sqlite3.h"),
         .target = target,
@@ -104,8 +102,7 @@ pub fn build(b: *std.Build) void {
         .root_module = upstream_mod,
     })).step);
 
-    // Mistakes that must not compile. Each file has to fail with an error
-    // line that ends with the given text.
+    // Mistakes that must not compile, each with text its error must hold.
     const compile_errors = [_]struct { file: []const u8, message: []const u8 }{
         .{ .file = "bind_unsigned_64", .message = "Statement.bind cannot bind a u64, which may not fit an i64; cast it to i64 first" },
         .{ .file = "bind_pointer", .message = "Statement.bind cannot bind a *const i64" },
@@ -178,9 +175,8 @@ pub fn build(b: *std.Build) void {
         .root_module = examples_check_mod,
     })).step);
 
-    // A program that times the statements of `sqlite.query` against the bind
-    // and step calls that do the same work. The tests build it, and its own
-    // step runs it, best with -Doptimize=ReleaseFast.
+    // Times `sqlite.query` against the bind and step calls that do the same
+    // work. Run it with -Doptimize=ReleaseFast.
     const measure_exe = b.addExecutable(.{
         .name = "measure-query",
         .root_module = b.createModule(.{
@@ -195,9 +191,8 @@ pub fn build(b: *std.Build) void {
     measure.has_side_effects = true;
     b.step("measure-query", "Time sqlite.query against the bind and step calls, per row").dependOn(&measure.step);
 
-    // The linter is a package of its own, in lint/, and runs as a child build.
-    // This build never compiles zlinter's build script, so a zlinter that lags
-    // a newer Zig fails this step and leaves building and testing alone.
+    // The linter runs as a child build, so a zlinter that lags a newer Zig
+    // fails this step alone.
     const lint = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "lint", "--" });
     lint.setCwd(b.path("lint"));
     lint.addPassthruArgs();

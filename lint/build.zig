@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Builds the linter and runs it over the library, one directory up.
-//!
-//! The linter is a package of its own so that the library's build never
-//! compiles zlinter's build script: a dependency listed in the library's
-//! `build.zig.zon` has its `build` function compiled into every `zig build`,
-//! here and in every project that depends on the library. A zlinter that
-//! lags a newer Zig then fails `zig build lint` and nothing else.
+//! Builds the linter and runs it over the library, one directory up. It is a
+//! package of its own because every `zig build` of the library and of its
+//! dependents compiles the `build` function of each dependency the library's
+//! `build.zig.zon` lists. A zlinter that lags a newer Zig fails only here.
 //!
 //! A built-in rule is in the set when std's own code follows it. README.md
 //! in this directory has the numbers for each rule, on and off.
@@ -32,7 +29,7 @@ pub fn build(b: *std.Build) void {
 
     var builder = zlinter.builder(b, .{ .dependency = zlinter_dependency });
 
-    // Names. std has no limit on the length of a name, so those checks are off.
+    // std has no limit on the length of a name.
     builder.addRule(.{ .builtin = .declaration_naming }, .{
         .decl_name_min_len = .off,
         .decl_name_max_len = .off,
@@ -52,19 +49,16 @@ pub fn build(b: *std.Build) void {
     builder.addRule(.{ .builtin = .function_naming }, .{});
     builder.addRule(.{ .builtin = .file_naming }, .{});
 
-    // Dead and outdated code.
     builder.addRule(.{ .builtin = .no_unused }, .{ .container_declaration = .@"error" });
     builder.addRule(.{ .builtin = .no_deprecated }, .{ .severity = .@"error" });
     builder.addRule(.{ .builtin = .no_comment_out_code }, .{ .severity = .@"error" });
 
-    // Idioms std keeps to.
     builder.addRule(.{ .builtin = .require_fmt }, .{ .severity = .@"error" });
     builder.addRule(.{ .builtin = .no_hidden_allocations }, .{ .severity = .@"error" });
     builder.addRule(.{ .builtin = .no_orelse_unreachable }, .{ .severity = .@"error" });
     builder.addRule(.{ .builtin = .no_literal_only_bool_expression }, .{});
     builder.addRule(.{ .builtin = .switch_case_ordering }, .{ .else_is_last = .@"error" });
 
-    // The project's own rules.
     builder.addRule(.{ .custom = .{ .name = "no_name_prefix", .path = "rules/no_name_prefix.zig" } }, .{
         // The language, and the module, whose name C puts in front of every name.
         .prefixes = &[_][]const u8{ "zig", "sqlite" },

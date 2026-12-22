@@ -5,10 +5,9 @@
 //!
 //!     zig build example-checked_notes -- notes.db "Buy milk" "Call the plumber"
 //!
-//! The program adds each note after the file name to the database in that
-//! file, creating the file when it does not exist, and then prints every
-//! note in it with its number. The name ":memory:" keeps the notes in memory
-//! for one run.
+//! Adds each note to the database in the file, creating the file when it
+//! does not exist, then prints every note with its number. The name
+//! ":memory:" keeps the notes for one run.
 
 const std = @import("std");
 const sqlite = @import("sqlite");

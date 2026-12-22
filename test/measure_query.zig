@@ -6,10 +6,9 @@
 //!     zig build measure-query -Doptimize=ReleaseFast
 //!
 //! Each case runs the same rows both ways, taking turns, in several rounds,
-//! and the program prints the median time per row of each way. The database
-//! is in memory, so the times are those of the calls and of SQLite, and no
-//! disk takes part. The numbers hold steadier when the program stays on one
-//! processor, which `taskset -c 6` in front of the command gives on Linux.
+//! and prints the median time per row of each way. The database is in
+//! memory, so no disk takes part. The numbers hold steadier on one processor,
+//! as `taskset -c 6` in front of the command gives on Linux.
 
 const std = @import("std");
 const sqlite = @import("sqlite");

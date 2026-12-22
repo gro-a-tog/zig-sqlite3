@@ -2,12 +2,10 @@
 
 //! Zig bindings for SQLite, the embedded SQL database engine.
 //!
-//! There are two layers. `c` is `sqlite3.h` exactly as `zig translate-c`
-//! reads it. Everything else in this module is the Zig layer on top of it,
-//! and it is what callers use: `Database` and `Statement` are small values
-//! with methods, one method for each C function, named the way the standard
-//! library would name it. `sqlite3_prepare_v3` is `Database.prepare`. Every
-//! doc comment names the C function it wraps.
+//! `c` is `sqlite3.h` as `zig translate-c` reads it. The rest of this module
+//! is the Zig layer that callers use: one method for each C function, named
+//! as std would name it, with a doc comment that names the C function.
+//! `sqlite3_prepare_v3` is `Database.prepare`.
 //!
 //!     var diagnostics: sqlite.Diagnostics = .{};
 //!     defer diagnostics.deinit();
@@ -22,12 +20,10 @@
 //!     _ = try insert.step(&diagnostics);
 //!
 //! A failure is an error from `Error`. A function whose failure SQLite
-//! explains in words takes a `?*Diagnostics` last and fills it with the
-//! extended result code and SQLite's message.
+//! explains in words takes a `?*Diagnostics` last.
 //!
-//! `query` holds statements whose SQL text the compiler reads. It calls only
-//! the declarations of this layer, checks the values of each call against the
-//! text, and reads rows into Zig types in one call.
+//! `query` holds statements whose SQL text the compiler checks against the
+//! values of each call, and reads rows into Zig types.
 
 const std = @import("std");
 
@@ -362,11 +358,10 @@ pub const ResultCode = enum(c_int) {
         return @fromBackingInt(@backingInt(code) & 0xff);
     }
 
-    /// Fails with the error of `code`'s primary code. `.ok`, `.row` and
-    /// `.done` and their extended codes are success. `.notice`, `.warning`
-    /// and codes SQLite does not define are `error.Unexpected`, because
-    /// SQLite only logs the first two and never returns them. This is the
-    /// one place that maps codes to errors.
+    /// Fails with the error of `code`'s primary code. `.ok`, `.row`, `.done`
+    /// and their extended codes succeed. `.notice`, `.warning` and codes
+    /// SQLite does not define are `error.Unexpected`, since SQLite only logs
+    /// the first two.
     pub fn err(code: ResultCode) Error!void {
         return switch (code.primary()) {
             .ok, .row, .done => {},

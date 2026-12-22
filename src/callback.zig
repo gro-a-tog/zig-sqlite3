@@ -12,7 +12,7 @@ const std = @import("std");
 
 /// One kind of handler.
 pub const Shape = struct {
-    /// What compile errors call it, for example "a stanza handler".
+    /// What compile errors call it, for example "a busy handler".
     name: []const u8,
     /// The parameters every handler of this kind takes, before its data.
     params: []const type,

@@ -15,8 +15,7 @@
 //!     };
 //!
 //! Modelled on `std.zon.parse.Diagnostics`, which `std.zon.parse.fromSlice`
-//! fills when it fails, and on the diagnostics of a `GError` in our
-//! zig-gobject.
+//! fills when it fails.
 
 const Diagnostics = @This();
 

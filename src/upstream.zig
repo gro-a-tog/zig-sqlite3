@@ -3,21 +3,14 @@
 //! An account of every declaration in `sqlite3.h`: each function, variable,
 //! type, callback and constant, and what stands for it in Zig.
 //!
-//! The tests at the bottom read the `sqlite3.h` of the pinned SQLite
-//! release and fail when a declaration is not listed here, when an entry
-//! here no longer matches the header, or when an entry points at something
-//! that does not exist. Each entry holds the C declaration in full, so a
-//! declaration that changed is named as changed, with both forms printed.
-//! Another test reads the symbols of the compiled library and fails when a
-//! function is missing that an entry needs, or present that an entry says
-//! the build leaves out.
+//! The tests fail when a declaration of the pinned `sqlite3.h` is not listed
+//! here, when an entry no longer matches the header, or when an entry points
+//! at nothing. Another test fails when the compiled library lacks a function
+//! an entry needs, or has one an entry says the build leaves out. After a
+//! move to a new SQLite release, `zig build test` lists what to do.
 //!
-//! After moving to a new SQLite release, run `zig build test`. Its output
-//! is the list of what to do.
-//!
-//! A Zig name is the one the standard library would give, so it does not
-//! have to resemble the C name. The entry here and the "Wraps" in the doc
-//! comment are what tie the two together.
+//! The entry here and the "Wraps" in the doc comment tie a Zig name to its
+//! C name, which it need not resemble.
 
 const std = @import("std");
 const sqlite = @import("sqlite");
@@ -1128,10 +1121,6 @@ const shifted_enums = [_][]const u8{
     "Database.OpenFlags.Cache",
 };
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 const testing = std.testing;
 
 /// `sqlite3.h` of the pinned release, as the build found it.
@@ -1262,10 +1251,8 @@ test "the translated header declares the same names as the header's text" {
     }
     if (unknown != 0) return error.ScannerMissedDeclarations;
 
-    // And every function and callback the scanner found is one Zig can call,
-    // unless the build leaves out its feature. The header hides several of
-    // those behind the macro that enables them, such as
-    // SQLITE_ENABLE_SESSION, and two behind NDEBUG.
+    // Every function and callback the scanner found is one Zig can call,
+    // unless the build leaves out its feature.
     for (upstream) |declaration| {
         switch (declaration.kind) {
             .function, .callback, .variable => {},

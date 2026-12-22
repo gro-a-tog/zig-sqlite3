@@ -2,10 +2,9 @@
 
 //! A compiled SQL statement. `sqlite3_stmt`. `Database.prepare` makes one.
 //!
-//! A `Statement` is one pointer wide. Copy it freely: every copy names the
-//! same statement, and `finalize` ends it for all of them. A statement
-//! belongs to its connection, and the rules for threads are the
-//! connection's.
+//! A `Statement` is one pointer wide. Every copy names the same statement,
+//! and `finalize` ends it for all of them. The connection's rules for
+//! threads hold for its statements.
 //!
 //! Bind values to the parameters, step through the rows, and read the
 //! columns of each row:
@@ -539,7 +538,6 @@ test getRow {
     try testing.expectEqual(@as(f64, 0.5), row.weight);
     try testing.expectEqual(Direction.incoming, row.direction);
     try testing.expectEqual(@as(?sqlite.Blob, null), row.data);
-    // A struct with another number of fields than the row has columns fails.
     try testing.expectError(error.TypeMismatch, select.getRow(struct { id: i64, weight: f64 }));
     try testing.expectError(error.TypeMismatch, select.getRow(struct { id: i64, weight: f64, direction: Direction, data: ?sqlite.Blob, extra: i64 }));
 }
