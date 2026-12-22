@@ -32,6 +32,16 @@ replaced it.
   `Database.OpenFlags`, `Database.CheckpointMode`. Abbreviate only where std
   does.
 
+## Comments
+
+Comments follow std's. A doc comment states the contract in one to three
+lines: what the declaration does or returns, who owns memory, what its
+errors mean. An inline comment says why when the code cannot: a
+specification section, a constraint of a platform or library, an
+invariant. History, dates, incidents and the paths of notes outside the
+code belong in commit messages, since a reader of the code cannot use
+them.
+
 ## Become the language
 
 Write Zig the way std is written. Other projects depend on this library, so
