@@ -1,16 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! An account of every declaration in `sqlite3.h`: each function, variable,
-//! type, callback and constant, and what stands for it in Zig.
-//!
-//! The tests fail when a declaration of the pinned `sqlite3.h` is not listed
-//! here, when an entry no longer matches the header, or when an entry points
-//! at nothing. Another test fails when the compiled library lacks a function
-//! an entry needs, or has one an entry says the build leaves out. After a
-//! move to a new SQLite release, `zig build test` lists what to do.
-//!
-//! The entry here and the "Wraps" in the doc comment tie a Zig name to its
-//! C name, which it need not resemble.
+//! An account of every declaration in `sqlite3.h` and what stands for it in
+//! Zig. The tests fail where the pinned header, the compiled library and this
+//! account disagree, so after a move to a new SQLite release `zig build test`
+//! lists what to do. An entry here and the "Wraps" in a doc comment tie a Zig
+//! name to its C name.
 
 const std = @import("std");
 const sqlite = @import("sqlite");

@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Checks typed Zig handlers at compile time, so that each can be wrapped
-//! into the C callback SQLite calls.
-//!
-//! C passes every callback a `void *userdata`. Here a handler declares the
-//! real type of its data as its last parameter, and the function that
-//! registers it takes a value of exactly that type. A handler that needs no
-//! data leaves the parameter out, and the caller passes `{}`.
+//! into the C callback SQLite calls. In place of C's `void *userdata`, a
+//! handler declares the type of its data as its last parameter, and the
+//! function that registers it takes a value of exactly that type, or `{}`
+//! for a handler that takes none.
 
 const std = @import("std");
 

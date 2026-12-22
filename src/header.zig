@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Reads the declarations out of the text of `sqlite3.h`, so that
-//! `upstream.zig` can compare them with its account of the header.
-//!
+//! Reads the declarations out of the text of `sqlite3.h` for `upstream.zig`.
 //! It knows only the shapes `sqlite3.h` uses: a `#define`, a `typedef`, a
 //! `struct` definition, a function prototype and a variable. Any other shape
 //! is an error, so a new one upstream is noticed. Every branch of every `#if`

@@ -1,25 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! A compiled SQL statement. `sqlite3_stmt`. `Database.prepare` makes one.
-//!
-//! A `Statement` is one pointer wide. Every copy names the same statement,
-//! and `finalize` ends it for all of them. The connection's rules for
-//! threads hold for its statements.
-//!
-//! Bind values to the parameters, step through the rows, and read the
-//! columns of each row:
-//!
-//!     const select = try db.prepare("SELECT id, body FROM note WHERE id > ?1", .{}, &diagnostics);
-//!     defer select.finalize();
-//!     try select.bindAll(.{after});
-//!     while (try select.step(&diagnostics)) {
-//!         const note = try select.getRow(struct { id: i64, body: []const u8 });
-//!         std.log.info("{d}: {s}", .{ note.id, note.body });
-//!     }
-//!
-//! Parameters count from 1, as `?1` does in SQL. Columns count from 0.
-//! Text and blobs that a getter returns belong to the statement and stay
-//! valid until it steps, resets or finalizes.
+//! A compiled SQL statement. `sqlite3_stmt`. `Database.prepare` makes one. A
+//! `Statement` is one pointer wide, every copy names the same statement, and
+//! its connection's rules for threads hold for it. Parameters count from 1,
+//! as `?1` does in SQL, and columns from 0. Text and blobs a getter returns
+//! belong to the statement until it steps, resets or finalizes.
 
 const Statement = @This();
 

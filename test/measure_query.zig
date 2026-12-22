@@ -1,14 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Times the statements of `sqlite.query` against the calls of the bindings
-//! that do the same work, per row:
+//! that do the same work, taking turns, and prints the median time per row of
+//! each. The database is in memory. `taskset -c 6` steadies the numbers.
 //!
 //!     zig build measure-query -Doptimize=ReleaseFast
-//!
-//! Each case runs the same rows both ways, taking turns, in several rounds,
-//! and prints the median time per row of each way. The database is in
-//! memory, so no disk takes part. The numbers hold steadier on one processor,
-//! as `taskset -c 6` in front of the command gives on Linux.
 
 const std = @import("std");
 const sqlite = @import("sqlite");

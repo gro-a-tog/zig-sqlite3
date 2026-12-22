@@ -1,29 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Zig bindings for SQLite, the embedded SQL database engine.
-//!
-//! `c` is `sqlite3.h` as `zig translate-c` reads it. The rest of this module
-//! is the Zig layer that callers use: one method for each C function, named
-//! as std would name it, with a doc comment that names the C function.
-//! `sqlite3_prepare_v3` is `Database.prepare`.
-//!
-//!     var diagnostics: sqlite.Diagnostics = .{};
-//!     defer diagnostics.deinit();
-//!
-//!     const db: sqlite.Database = try .open("notes.db", .{}, &diagnostics);
-//!     defer db.close();
-//!     try db.exec("CREATE TABLE IF NOT EXISTS note (body TEXT NOT NULL)", &diagnostics);
-//!
-//!     const insert = try db.prepare("INSERT INTO note (body) VALUES (?1)", .{}, &diagnostics);
-//!     defer insert.finalize();
-//!     try insert.bindAll(.{"Buy milk"});
-//!     _ = try insert.step(&diagnostics);
-//!
-//! A failure is an error from `Error`. A function whose failure SQLite
-//! explains in words takes a `?*Diagnostics` last.
-//!
-//! `query` holds statements whose SQL text the compiler checks against the
-//! values of each call, and reads rows into Zig types.
+//! Zig bindings for SQLite. `c` is `sqlite3.h` as `zig translate-c` reads it;
+//! the rest is the Zig layer: one method for each C function, named as std
+//! would name it, with a doc comment that names the C function. A failure is
+//! an error from `Error`, explained in a `?*Diagnostics` where SQLite explains
+//! it. `query` holds statements whose SQL text the compiler checks.
 
 const std = @import("std");
 

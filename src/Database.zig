@@ -1,15 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! A connection to a database. `sqlite3`.
-//!
-//! A `Database` is one pointer wide. Every copy names the same connection,
-//! and `close` ends it for all of them.
-//!
-//! SQLite is compiled in serialized mode, so threads may share a connection
-//! and SQLite holds its mutex during each call. The connection keeps only
-//! the latest error message, which may be another thread's. A connection
-//! opened with `.threading = .multi_thread` has no mutex, so one thread at a
-//! time may use it and its statements.
+//! A connection to a database. `sqlite3`. A `Database` is one pointer wide,
+//! and every copy names the same connection. SQLite is compiled in serialized
+//! mode, so threads may share a connection, whose one error message may then
+//! be another thread's. A connection opened with `.threading = .multi_thread`
+//! has no mutex, so one thread at a time may use it and its statements.
 
 const Database = @This();
 

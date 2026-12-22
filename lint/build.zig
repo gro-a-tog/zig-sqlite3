@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Builds the linter and runs it over the library, one directory up. It is a
-//! package of its own because every `zig build` of the library and of its
-//! dependents compiles the `build` function of each dependency the library's
-//! `build.zig.zon` lists. A zlinter that lags a newer Zig fails only here.
-//!
-//! A built-in rule is in the set when std's own code follows it. README.md
-//! in this directory has the numbers for each rule, on and off.
+//! package of its own so that a zlinter that lags a newer Zig fails only
+//! `zig build lint`, not every build of the library and its dependents. A
+//! built-in rule is in the set when std's own code follows it; README.md in
+//! this directory has the numbers for each rule.
 
 const std = @import("std");
 const zlinter = @import("zlinter");

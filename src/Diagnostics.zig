@@ -1,21 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! What SQLite said about a failure. A function that SQLite explains its
-//! failures for takes a pointer to diagnostics last and fills them when it
-//! returns an error. Start them as `.{}`, read them after a failure, and
-//! free what they hold with `deinit`. One diagnostics may serve many calls,
-//! and each failure replaces what they held. Null diagnostics drop the
-//! explanation and keep the error.
-//!
-//!     var diagnostics: sqlite.Diagnostics = .{};
-//!     defer diagnostics.deinit();
-//!     db.exec("INSERT INTO note VALUES (NULL)", &diagnostics) catch |err| {
-//!         std.log.err("cannot add the note: {f}", .{diagnostics});
-//!         return err;
-//!     };
-//!
-//! Modelled on `std.zon.parse.Diagnostics`, which `std.zon.parse.fromSlice`
-//! fills when it fails.
+//! failures for takes a `?*Diagnostics` last and fills it when it fails, each
+//! failure replacing the last. Start it as `.{}` and free it with `deinit`.
+//! Null drops the explanation and keeps the error. Modelled on
+//! `std.zon.parse.Diagnostics`.
 
 const Diagnostics = @This();
 

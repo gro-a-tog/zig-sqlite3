@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Keeps notes in an SQLite database, as `notes.zig` does, with statements
-//! whose SQL text the compiler checks:
+//! whose SQL text the compiler checks. Adds each note to the database in the
+//! file, then prints every note; the name ":memory:" keeps them for one run.
 //!
 //!     zig build example-checked_notes -- notes.db "Buy milk" "Call the plumber"
-//!
-//! Adds each note to the database in the file, creating the file when it
-//! does not exist, then prints every note with its number. The name
-//! ":memory:" keeps the notes for one run.
 
 const std = @import("std");
 const sqlite = @import("sqlite");
