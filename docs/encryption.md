@@ -54,7 +54,11 @@ These limits remain:
 
 - `ATTACH` of a file and `VACUUM INTO` a file fail with `error.CannotOpen`,
   since there is no way to give the other file a key. `ATTACH ':memory:'`
-  works.
+  works. A connection that takes URIs can still attach a plain file:
+  `ATTACH 'file:other.db?vfs=unix'` names a VFS that does not encrypt. Open
+  with `flags.uri` only when no such text comes from elsewhere.
+- A filename that leads past the VFS fails with `error.Misuse`: `:memory:`,
+  and a URI with `vfs=` or `mode=memory`.
 - `PRAGMA journal_mode = MEMORY` and `OFF` fail with `error.SqlLogic`. The
   section on free pages gives the reason.
 - `VACUUM` to another page size fails and leaves the database as it was.

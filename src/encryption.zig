@@ -24,8 +24,8 @@ pub const OpenError = error{
 } || sqlite.Error || std.Io.RandomSecureError;
 
 /// Opens the encrypted database in the file `filename`, or a new one. `key`
-/// is random bytes, not a password. `options.vfs` names the VFS that keeps
-/// the files. Temporary data stays in memory.
+/// is random bytes, not a password. Fails with `error.Misuse` when
+/// `filename` leads past `options.vfs`. Temporary data stays in memory.
 pub fn open(
     io: std.Io,
     filename: [:0]const u8,
@@ -40,17 +40,18 @@ pub fn open(
     defer std.crypto.secureZero(u8, &request.seed);
     try io.randomSecure(&request.seed);
 
-    const db = db: {
-        const name = try vfs.find(options.vfs);
-        vfs.pending = &request;
-        defer vfs.pending = null;
-        break :db Database.open(filename, .{ .flags = options.flags, .vfs = name }, diagnostics) catch |err|
-            return switch (request.failure orelse return err) {
-                .wrong_key => explain(diagnostics, error.WrongKey, "the database is encrypted with another key"),
-                .not_encrypted => explain(diagnostics, error.NotEncrypted, "the database is not encrypted"),
-            };
-    };
+    const name = try vfs.find(options.vfs);
+    vfs.pending = &request;
+    defer vfs.pending = null;
+    const db = Database.open(filename, .{ .flags = options.flags, .vfs = name }, diagnostics) catch |err|
+        return switch (request.failure orelse return err) {
+            .wrong_key => explain(diagnostics, error.WrongKey, "the database is encrypted with another key"),
+            .not_encrypted => explain(diagnostics, error.NotEncrypted, "the database is not encrypted"),
+        };
     errdefer db.close();
+    // The VFS takes the request when it opens the file. A URI may name
+    // another VFS, and a database in memory has no file.
+    if (vfs.pending != null) return result.failWith(diagnostics, .misuse, "the filename names no file of the encrypting VFS");
 
     var reserved_bytes: c_int = vfs.reserved_bytes;
     try result.checkWith(
@@ -407,6 +408,23 @@ test "open tells a wrong key and a plain database apart" {
     try testing.expectEqualStrings("the database is encrypted with another key", diagnostics.message);
     try testing.expectError(error.Misuse, open(testing.io, files.path(), "", .{}, &diagnostics));
     try testing.expectError(error.Misuse, open(testing.io, "", &test_key, .{}, &diagnostics));
+    // These would open a database that is not encrypted.
+    var uri: [160]u8 = undefined;
+    const with_uri: Database.OpenOptions = .{ .flags = .{ .uri = true } };
+    for ([_][]const u8{ "?vfs=unix", "?mode=memory", "?vfs=memdb" }) |query| {
+        const name = try mem.printSentinel(&uri, "file:{s}{s}", .{ files.path(), query }, 0);
+        // The VFS "unix" is there on POSIX systems only.
+        const err = if (builtin.os.tag == .windows and mem.eql(u8, query, "?vfs=unix")) error.SqlLogic else error.Misuse;
+        try testing.expectError(err, open(testing.io, name, &test_key, with_uri, &diagnostics));
+    }
+    try testing.expectError(error.Misuse, open(testing.io, ":memory:", &test_key, .{}, &diagnostics));
+    {
+        const name = try mem.printSentinel(&uri, "file:{s}?mode=ro", .{files.path()}, 0);
+        const db = try open(testing.io, name, &test_key, with_uri, null);
+        defer db.close();
+        try testing.expectEqual(1, try testScalar(db, "SELECT count(*) FROM note"));
+        try testing.expectError(error.ReadOnly, db.exec("DELETE FROM note", null));
+    }
     {
         // Without a key nothing reads and nothing writes.
         const db: Database = try .open(files.path(), .{}, null);
