@@ -183,6 +183,12 @@ header back and writes both at once:
 The checksums would tell whether two pages are equal, so they are encrypted
 with the page.
 
+SQLite draws new salts each time it starts the log again. A frame of an
+earlier log would open at its old offset, so each read compares the frame's
+salts with those in the header, and another salt is damage. SQLite leaves
+the salts of a frame zero while it still has to renew the frame's checksum.
+The VFS writes the salts of the header in their place.
+
 After a crash SQLite reads the log from its start. A frame that does not
 open then reads as zeros, which SQLite takes for the end of the log. In all
 other reads such a frame is damage.

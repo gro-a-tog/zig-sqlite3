@@ -1022,6 +1022,35 @@ test "damage: each changed byte of the write-ahead log is found, or ends it" {
     }
 }
 
+test "damage: a frame opens only in its own log" {
+    const gpa = testing.allocator;
+    var prng: std.Random.DefaultPrng = .init(testing.random_seed);
+    var disk: Disk = .{ .gpa = gpa, .random = prng.random() };
+    defer disk.deinit();
+    try disk_vfs.register(&disk);
+    const db = try openOnDisk(true);
+    defer db.close();
+    try db.exec(
+        \\PRAGMA journal_mode = WAL;
+        \\CREATE TABLE a (n INTEGER);
+        \\INSERT INTO a VALUES (0);
+        \\CREATE TABLE b (n INTEGER);
+        \\INSERT INTO b VALUES (0);
+        \\PRAGMA wal_checkpoint(TRUNCATE);
+        \\UPDATE a SET n = 1;
+    , null);
+    const log = disk.files.get("test.db-wal").?;
+    const earlier = try gpa.dupe(u8, log.current.items);
+    defer gpa.free(earlier);
+    try db.exec("PRAGMA wal_checkpoint(TRUNCATE); UPDATE b SET n = 1", null);
+    try testing.expectEqual(earlier.len, log.current.items.len);
+    @memcpy(log.current.items[32..], earlier[32..]);
+    const other = try openOnDisk(true);
+    defer other.close();
+    try testing.expectError(error.InputOutput, readInt(other, "SELECT n FROM b"));
+    try testing.expectEqual(.io_error_data, other.getExtendedErrorCode());
+}
+
 test "damage: each changed byte of the rollback journal is found" {
     const gpa = testing.allocator;
     var prng: std.Random.DefaultPrng = .init(testing.random_seed);

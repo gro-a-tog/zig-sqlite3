@@ -381,7 +381,11 @@ fn Methods(comptime Contents: type) type {
         }
 
         fn lockSharedMemory(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) callconv(.c) c_int {
-            const base = contentsOf(file).base;
+            const contents = contentsOf(file);
+            if (Contents == Main) if (contents.log) |log| {
+                log.salts = null;
+            };
+            const base = contents.base;
             return base.methods().xShmLock.?(base.file, offset, n, flags);
         }
 
@@ -809,6 +813,10 @@ const Log = struct {
     main: *Main,
     /// Null until the header of the log was read or written.
     page_size: ?usize,
+    /// The salts in the header of the log, which each of its frames repeats.
+    /// Null after SQLite took or dropped a lock. Another connection starts
+    /// the log again only while this one holds none.
+    salts: ?[8]u8,
     /// Whether SQLite is reading the log from its start, to find where it
     /// ends. A frame that does not open is then the end, as a frame with a
     /// wrong checksum is to SQLite.
@@ -846,6 +854,7 @@ const Log = struct {
             .base = base,
             .main = mainOf(name),
             .page_size = null,
+            .salts = null,
             .is_recovering = false,
             .buffer = .empty,
             .held = .nothing,
@@ -884,8 +893,8 @@ const Log = struct {
             return code;
         }
 
-        const size_code = log.loadPageSize();
-        if (size_code != c.SQLITE_OK) return size_code;
+        const header_code = log.loadHeader();
+        if (header_code != c.SQLITE_OK) return header_code;
         const page_size = log.page_size orelse return c.SQLITE_IOERR_READ;
         const position = locate(page_size, offset) orelse return c.SQLITE_IOERR_READ;
         const is_whole = buffer.len == frame_header_len + page_size;
@@ -912,8 +921,8 @@ const Log = struct {
             log.held = .nothing;
             return log.writeHeader(bytes[0..header_len]);
         }
-        const size_code = log.loadPageSize();
-        if (size_code != c.SQLITE_OK) return size_code;
+        const header_code = log.loadHeader();
+        if (header_code != c.SQLITE_OK) return header_code;
         const page_size = log.page_size orelse return rejectWrite("the write-ahead log", bytes.len, offset);
         const position = locate(page_size, offset) orelse return rejectWrite("the write-ahead log", bytes.len, offset);
 
@@ -922,6 +931,8 @@ const Log = struct {
             const frame = log.buffer.get(frame_header_len + page_size) catch return c.SQLITE_NOMEM;
             const is_held = log.held == .frame and log.held.frame == offset;
             @memcpy(frame[0..frame_header_len], bytes);
+            // SQLite leaves the salts out until it has all of the checksums.
+            if (mem.allEqual(u8, frame[8..16], 0)) frame[8..16].* = log.salts orelse frame[8..16].*;
             if (is_held) return log.writeFrame(frame, offset);
             log.held = .{ .header = offset };
             return c.SQLITE_OK;
@@ -1037,7 +1048,9 @@ const Log = struct {
         const frame = log.buffer.get(frame_header_len + page_size) catch return c.SQLITE_NOMEM;
         const code = log.base.read(frame, offset);
         if (code != c.SQLITE_OK) return code;
-        if (!log.unsealFrame(frame, offset)) return reportDamage("the write-ahead log is damaged at %llu", offset);
+        // A frame of an earlier log opens too, in its old place.
+        const is_current = if (log.salts) |salts| mem.eql(u8, frame[8..16], &salts) else false;
+        if (!is_current or !log.unsealFrame(frame, offset)) return reportDamage("the write-ahead log is damaged at %llu", offset);
         return c.SQLITE_OK;
     }
 
@@ -1054,7 +1067,7 @@ const Log = struct {
         if (mem.readInt(u32, version, .big) != sealed_version) return refuse("the write-ahead log is not encrypted");
         mem.writeInt(u32, version, plain_version, .big);
         header[24..32].* = checksumHeader(header);
-        log.takePageSize(header);
+        log.adopt(header);
         return c.SQLITE_OK;
     }
 
@@ -1062,21 +1075,23 @@ const Log = struct {
         var sealed = header.*;
         mem.writeInt(u32, sealed[4..8], sealed_version, .big);
         sealed[24..32].* = checksumHeader(&sealed);
-        log.takePageSize(header);
+        log.adopt(header);
         return log.base.write(&sealed, 0);
     }
 
-    /// Fills `page_size` from the header of a log that another connection
-    /// began. SQLite finds the frames of such a log without the header.
-    fn loadPageSize(log: *Log) c_int {
-        if (log.page_size != null) return c.SQLITE_OK;
+    /// Fills `page_size` and `salts` from the header, unless they are known.
+    /// SQLite finds the frames that another connection wrote without it.
+    fn loadHeader(log: *Log) c_int {
+        if (log.page_size != null and log.salts != null) return c.SQLITE_OK;
         var header: [header_len]u8 = undefined;
         return log.readHeader(&header);
     }
 
-    fn takePageSize(log: *Log, header: *const [header_len]u8) void {
+    /// Takes from a header what the frames after it have in common.
+    fn adopt(log: *Log, header: *const [header_len]u8) void {
         const n: usize = mem.readInt(u32, header[8..12], .big);
         log.page_size = if (isPageSize(n)) n else null;
+        log.salts = header[16..24].*;
     }
 
     fn checksumHeader(header: *const [header_len]u8) [8]u8 {
