@@ -90,3 +90,59 @@ test "a process sees what another wrote to a log that it started again" {
     try after.run("PRAGMA integrity_check", .{}, "ok");
     try after.close();
 }
+
+test "processes that write at the same time lose nothing" {
+    for ([_][]const u8{ "WAL", "DELETE" }) |mode| {
+        var directory: Directory = .{ .tmp = testing.tmpDir(.{}), .buffer = undefined };
+        defer directory.tmp.cleanup();
+        const path = try directory.path();
+        var prng: std.Random.DefaultPrng = .init(testing.random_seed);
+        const random = prng.random();
+
+        var connections: [3]Connection = undefined;
+        var opened: usize = 0;
+        defer for (connections[0..opened]) |*connection| connection.child.kill(io);
+        for (&connections) |*connection| {
+            try connection.open(path);
+            opened += 1;
+        }
+        try connections[0].run(
+            "PRAGMA journal_mode = {s}; CREATE TABLE total (id INTEGER PRIMARY KEY, n INTEGER); " ++
+                "INSERT INTO total VALUES (0, 0), (1, 0), (2, 0); CREATE TABLE entry (id INTEGER PRIMARY KEY, body TEXT)",
+            .{mode},
+            "ok",
+        );
+        for (&connections) |*connection| {
+            try connection.run("PRAGMA synchronous = OFF; PRAGMA cache_size = 4; PRAGMA wal_autocheckpoint = {d}", .{random.intRangeAtMost(u8, 3, 40)}, "ok");
+        }
+
+        const batch = 20;
+        const batches = 15;
+        for (0..batches) |_| {
+            for (0..batch) |_| for (&connections) |*connection| {
+                try connection.send(
+                    "BEGIN IMMEDIATE; UPDATE total SET n = n + 1 WHERE id = {d}; INSERT INTO entry (body) VALUES (hex(randomblob({d}))); COMMIT",
+                    .{ random.uintLessThan(u8, 3), random.uintLessThan(u16, 3000) },
+                );
+                // Each transaction keeps the two equal.
+                try connection.send("SELECT (SELECT sum(n) FROM total) - (SELECT count(*) FROM entry)", .{});
+                if (random.uintLessThan(u8, 8) == 0) {
+                    try connection.send("PRAGMA wal_checkpoint({s})", .{([_][]const u8{ "RESTART", "TRUNCATE" })[random.uintLessThan(usize, 2)]});
+                } else try connection.send("PRAGMA cache_size = {d}", .{random.intRangeAtMost(u8, 2, 40)});
+            };
+            for (0..batch) |_| for (&connections) |*connection| {
+                try connection.expect("ok");
+                try connection.expect("0");
+                try connection.expect("ok");
+            };
+        }
+        var buffer: [20]u8 = undefined;
+        const expected = try mem.print(&buffer, "{d}", .{batch * batches * connections.len});
+        for (&connections) |*connection| {
+            try connection.run("SELECT sum(n) FROM total", .{}, expected);
+            try connection.run("SELECT count(*) FROM entry", .{}, expected);
+            try connection.run("PRAGMA integrity_check", .{}, "ok");
+            try connection.close();
+        }
+    }
+}

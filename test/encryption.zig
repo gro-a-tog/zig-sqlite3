@@ -1307,10 +1307,106 @@ fn expectSharedLog(is_encrypted: bool) !void {
     try expectWhole(db);
 }
 
+/// Connections that write, read and move the log in turns, at random.
+fn expectConnectionsAgree(is_encrypted: bool) !void {
+    const gpa = testing.allocator;
+    var prng: std.Random.DefaultPrng = .init(testing.random_seed);
+    const random = prng.random();
+    for (0..if (is_debug) 3 else 20) |_| {
+        var disk: Disk = .{ .gpa = gpa, .random = random };
+        defer disk.deinit();
+        try disk_vfs.register(&disk);
+        var connections: [3]sqlite.Database = undefined;
+        for (&connections) |*db| db.* = try openOnDisk(is_encrypted);
+        defer for (connections) |db| db.close();
+        try connections[0].exec(
+            \\PRAGMA page_size = 1024;
+            \\PRAGMA journal_mode = WAL;
+            \\CREATE TABLE item (id INTEGER PRIMARY KEY, n INTEGER, body TEXT);
+        , null);
+        var expected: [40]i64 = @splat(0);
+        var sql: [256]u8 = undefined;
+        for (0..expected.len) |id| {
+            try connections[0].exec(try mem.printSentinel(&sql, "INSERT INTO item VALUES ({d}, 0, hex(randomblob(200)))", .{id}, 0), null);
+        }
+        for (0..400) |_| {
+            const db = &connections[random.uintLessThan(usize, connections.len)];
+            switch (random.uintLessThan(u8, 10)) {
+                0...4 => {
+                    const id = random.uintLessThan(usize, expected.len);
+                    try db.exec(try mem.printSentinel(&sql, "UPDATE item SET n = n + 1 WHERE id = {d}", .{id}, 0), null);
+                    expected[id] += 1;
+                },
+                5 => try db.exec("PRAGMA wal_checkpoint(RESTART)", null),
+                6 => try db.exec("PRAGMA wal_checkpoint(TRUNCATE)", null),
+                7 => {
+                    db.close();
+                    db.* = try openOnDisk(is_encrypted);
+                },
+                8 => try db.exec("PRAGMA cache_size = 3", null),
+                else => {
+                    const id = random.uintLessThan(usize, expected.len);
+                    const found = try readInt(db.*, try mem.printSentinel(&sql, "SELECT n FROM item WHERE id = {d}", .{id}, 0));
+                    try testing.expectEqual(expected[id], found);
+                },
+            }
+        }
+        for (connections) |db| {
+            try expectWhole(db);
+            for (expected, 0..) |n, id| {
+                try testing.expectEqual(n, try readInt(db, try mem.printSentinel(&sql, "SELECT n FROM item WHERE id = {d}", .{id}, 0)));
+            }
+        }
+        try testing.expectEqual(0, disk.complaints);
+    }
+}
+
 test "a plain database shares its log between connections" {
     try expectSharedLog(false);
+    try expectConnectionsAgree(false);
 }
 
 test "an encrypted database shares its log between connections" {
     try expectSharedLog(true);
+}
+
+test "an encrypted database shows each connection what the others wrote" {
+    try expectConnectionsAgree(true);
+}
+
+test "an encrypted database shares its log with a connection that never read the page size" {
+    const gpa = testing.allocator;
+    var prng: std.Random.DefaultPrng = .init(testing.random_seed);
+    for ([_]bool{ true, false }) |is_new| {
+        var disk: Disk = .{ .gpa = gpa, .random = prng.random() };
+        defer disk.deinit();
+        try disk_vfs.register(&disk);
+        const maker = try openOnDisk(true);
+        defer maker.close();
+        // One that opened the file while it was empty, and one that finds a
+        // log that it can write to without a look at its header.
+        const early = if (is_new) try openOnDisk(true) else null;
+        defer if (early) |db| db.close();
+        try maker.exec(
+            \\PRAGMA page_size = 1024;
+            \\PRAGMA journal_mode = WAL;
+            \\CREATE TABLE a (n INTEGER);
+            \\INSERT INTO a VALUES (0);
+            \\CREATE TABLE c (n INTEGER);
+            \\CREATE TABLE d (n INTEGER);
+            \\CREATE TABLE e (n INTEGER);
+            \\CREATE TABLE b (n INTEGER);
+            \\INSERT INTO b VALUES (0);
+            \\PRAGMA wal_checkpoint(TRUNCATE);
+        , null);
+        // The log then holds page 1 alone, or another page alone.
+        try maker.exec(if (is_new) "PRAGMA user_version = 1" else "UPDATE a SET n = 1", null);
+        const late = if (is_new) null else try openOnDisk(true);
+        defer if (late) |db| db.close();
+        const other = early orelse late.?;
+        try other.exec("UPDATE b SET n = 2", null);
+        try testing.expectEqual(@intFromBool(!is_new), try readInt(other, "SELECT n FROM a"));
+        try testing.expectEqual(2, try readInt(maker, "SELECT n FROM b"));
+        try expectWhole(maker);
+    }
 }

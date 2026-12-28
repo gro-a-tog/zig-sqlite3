@@ -582,14 +582,17 @@ const Main = struct {
         main.page_key = keys.page;
     }
 
-    /// Reads the header again, for a log or journal that belongs to it.
+    /// Reads the header and the size of the pages again, for a log or
+    /// journal that belongs to them. Another connection may have made the
+    /// database, and SQLite may find page 1 in the log alone.
     fn refresh(main: *Main) c_int {
-        var bytes: [@sizeOf(Header)]u8 = undefined;
-        const code = main.base.read(&bytes, 0);
+        var clear: [clear_len]u8 = undefined;
+        const code = main.base.read(&clear, 0);
         if (code == c.SQLITE_IOERR_SHORT_READ) return c.SQLITE_OK;
         if (code != c.SQLITE_OK) return code;
-        if (mem.allEqual(u8, &bytes, 0)) return c.SQLITE_OK;
-        main.adopt(&bytes) catch return reportDamage("page %llu of the database is damaged", 1);
+        if (mem.allEqual(u8, clear[0..16], 0)) return c.SQLITE_OK;
+        main.adopt(clear[0..16]) catch return reportDamage("page %llu of the database is damaged", 1);
+        if (pageSizeOf(&clear)) |size| main.page_size = size;
         return c.SQLITE_OK;
     }
 
@@ -617,11 +620,14 @@ const Main = struct {
         // overflow.
         const page = switch (number) {
             1 => blk: {
+                const known_size = main.page_size;
                 const code = main.loadFirstPage();
                 if (code != c.SQLITE_OK) {
                     @memset(buffer, 0);
                     return code;
                 }
+                // With pages of another size, `offset` is in another place.
+                if (main.page_size != known_size) return main.read(buffer, offset);
                 break :blk main.buffer.bytes[0..main.page_size];
             },
             else => blk: {
@@ -878,12 +884,9 @@ const Log = struct {
             return code;
         }
 
-        const page_size = log.page_size orelse size: {
-            var header: [header_len]u8 = undefined;
-            const code = log.readHeader(&header);
-            if (code != c.SQLITE_OK) return code;
-            break :size log.page_size orelse return c.SQLITE_IOERR_READ;
-        };
+        const size_code = log.loadPageSize();
+        if (size_code != c.SQLITE_OK) return size_code;
+        const page_size = log.page_size orelse return c.SQLITE_IOERR_READ;
         const position = locate(page_size, offset) orelse return c.SQLITE_IOERR_READ;
         const is_whole = buffer.len == frame_header_len + page_size;
         if (position.start + buffer.len > frame_header_len + page_size) return c.SQLITE_IOERR_READ;
@@ -909,6 +912,8 @@ const Log = struct {
             log.held = .nothing;
             return log.writeHeader(bytes[0..header_len]);
         }
+        const size_code = log.loadPageSize();
+        if (size_code != c.SQLITE_OK) return size_code;
         const page_size = log.page_size orelse return rejectWrite("the write-ahead log", bytes.len, offset);
         const position = locate(page_size, offset) orelse return rejectWrite("the write-ahead log", bytes.len, offset);
 
@@ -1059,6 +1064,14 @@ const Log = struct {
         sealed[24..32].* = checksumHeader(&sealed);
         log.takePageSize(header);
         return log.base.write(&sealed, 0);
+    }
+
+    /// Fills `page_size` from the header of a log that another connection
+    /// began. SQLite finds the frames of such a log without the header.
+    fn loadPageSize(log: *Log) c_int {
+        if (log.page_size != null) return c.SQLITE_OK;
+        var header: [header_len]u8 = undefined;
+        return log.readHeader(&header);
     }
 
     fn takePageSize(log: *Log, header: *const [header_len]u8) void {
