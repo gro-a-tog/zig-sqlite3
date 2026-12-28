@@ -1,0 +1,673 @@
+// SPDX-License-Identifier: MIT
+
+//! Databases whose files are encrypted. `open` opens one with a key, and
+//! `encryptFile` encrypts one that is plain. docs/encryption.md describes
+//! the files and the limits of the protection.
+
+const std = @import("std");
+const c = @import("c");
+const sqlite = @import("sqlite.zig");
+const result = @import("result.zig");
+const vfs = @import("encryption/vfs.zig");
+const builtin = @import("builtin");
+const mem = std.mem;
+
+const Database = sqlite.Database;
+const Diagnostics = sqlite.Diagnostics;
+
+/// Why `open` failed.
+pub const OpenError = error{
+    /// The database is encrypted with another key.
+    WrongKey,
+    /// The database is not encrypted. `encryptFile` encrypts it.
+    NotEncrypted,
+} || sqlite.Error || std.Io.RandomSecureError;
+
+/// Opens the encrypted database in the file `filename`, or a new one. `key`
+/// is random bytes, not a password. `options.vfs` names the VFS that keeps
+/// the files. Temporary data stays in memory.
+pub fn open(
+    io: std.Io,
+    filename: [:0]const u8,
+    key: []const u8,
+    options: Database.OpenOptions,
+    diagnostics: ?*Diagnostics,
+) OpenError!Database {
+    if (key.len == 0) return result.failWith(diagnostics, .misuse, "the key is empty");
+    if (filename.len == 0) return result.failWith(diagnostics, .misuse, "a temporary database on disk cannot be encrypted");
+
+    var request: vfs.Request = .{ .key = key, .seed = undefined };
+    defer std.crypto.secureZero(u8, &request.seed);
+    try io.randomSecure(&request.seed);
+
+    const db = db: {
+        const name = try vfs.find(options.vfs);
+        vfs.pending = &request;
+        defer vfs.pending = null;
+        break :db Database.open(filename, .{ .flags = options.flags, .vfs = name }, diagnostics) catch |err|
+            return switch (request.failure orelse return err) {
+                .wrong_key => explain(diagnostics, error.WrongKey, "the database is encrypted with another key"),
+                .not_encrypted => explain(diagnostics, error.NotEncrypted, "the database is not encrypted"),
+            };
+    };
+    errdefer db.close();
+
+    var reserved_bytes: c_int = vfs.reserved_bytes;
+    try result.checkWith(
+        db.handle,
+        c.sqlite3_file_control(db.handle, "main", c.SQLITE_FCNTL_RESERVE_BYTES, &reserved_bytes),
+        diagnostics,
+    );
+    try db.exec("PRAGMA temp_store = MEMORY", diagnostics);
+    return db;
+}
+
+/// Fills `diagnostics` for a failure that SQLite has no code for.
+fn explain(diagnostics: ?*Diagnostics, err: OpenError, message: [:0]const u8) OpenError {
+    @as(sqlite.Error!void, result.failWith(diagnostics, .not_a_database, message)) catch {};
+    return err;
+}
+
+/// Whether the main file of a connection that `Database.open` opened is an
+/// encrypted database. Its statements fail with `error.NotADatabase` then.
+pub fn isEncrypted(db: Database) sqlite.Error!bool {
+    // Another descriptor for the file would drop the locks of this process
+    // when it closes, so this reads through the connection's own.
+    var pointer: ?*c.sqlite3_file = null;
+    try result.check(c.sqlite3_file_control(db.handle, "main", c.SQLITE_FCNTL_FILE_POINTER, @ptrCast(&pointer)));
+    const file = pointer orelse return false;
+    // A database in memory has no methods.
+    const methods: *const c.sqlite3_io_methods = file.pMethods orelse return false;
+    var magic: [vfs.Header.expected_magic.len]u8 = undefined;
+    const code = methods.xRead.?(file, &magic, magic.len, 0);
+    if (code != c.SQLITE_IOERR_SHORT_READ) try result.check(code);
+    return mem.eql(u8, &magic, &vfs.Header.expected_magic);
+}
+
+/// Why `encryptFile` failed.
+pub const EncryptFileError = OpenError || std.Io.File.OpenError || std.Io.File.SyncError ||
+    std.Io.Dir.DeleteFileError || std.Io.Dir.RenameError;
+
+/// Encrypts the plain database in the file `filename`, and leaves one that
+/// is encrypted as it is. A crash leaves one or the other whole. Fails with
+/// `error.Busy` while another connection has the database open.
+pub fn encryptFile(
+    gpa: mem.Allocator,
+    io: std.Io,
+    filename: [:0]const u8,
+    key: []const u8,
+    diagnostics: ?*Diagnostics,
+) EncryptFileError!void {
+    const uri = try fileUriAlloc(gpa, filename, "");
+    defer gpa.free(uri);
+
+    // The new file is written beside the old one, checked, and then renamed
+    // over it. Until then the old one stays whole.
+    const source: Database = try .open(uri, .{ .flags = .{ .create = false, .uri = true } }, diagnostics);
+    // Closed last, so that no other connection writes to the old file.
+    defer source.close();
+    if (try isEncrypted(source)) return;
+
+    try lockWithoutLog(source, diagnostics);
+    // Another process may have renamed its own copy over the file while this
+    // one waited for the lock.
+    var has_moved: c_int = 0;
+    try result.check(c.sqlite3_file_control(source.handle, "main", c.SQLITE_FCNTL_HAS_MOVED, &has_moved));
+    if (has_moved != 0) return result.failWith(diagnostics, .busy, "another connection replaced the file");
+
+    // The name without symbolic links, since a rename replaces a link.
+    const path = source.getFilename("main") orelse
+        return result.failWith(diagnostics, .misuse, "the database is not in a file");
+    const copy_path = try mem.concatWithSentinel(gpa, u8, &.{ path, "-encrypting" }, 0);
+    defer gpa.free(copy_path);
+    const copy_journal_path = try mem.concat(gpa, u8, &.{ copy_path, "-journal" });
+    defer gpa.free(copy_journal_path);
+
+    const cwd: std.Io.Dir = .cwd();
+    // What an earlier call left when it was stopped.
+    try deleteFileIfPresent(cwd, io, copy_path);
+    try deleteFileIfPresent(cwd, io, copy_journal_path);
+    (try cwd.createFile(io, copy_path, .{ .exclusive = true, .permissions = private_file })).close(io);
+    errdefer {
+        cwd.deleteFile(io, copy_path) catch {};
+        cwd.deleteFile(io, copy_journal_path) catch {};
+    }
+
+    try writeCopy(gpa, io, source, copy_path, key, diagnostics);
+    {
+        const copy = try open(io, copy_path, key, .{ .flags = .{ .create = false } }, diagnostics);
+        defer copy.close();
+        try checkCopy(source, copy, diagnostics);
+    }
+    {
+        const file = try cwd.openFile(io, copy_path, .{ .mode = .read_write });
+        defer file.close(io);
+        try file.sync(io);
+    }
+    try deleteFileIfPresent(cwd, io, copy_journal_path);
+
+    // Nothing that belongs to the old file may stand beside the new one.
+    for ([_][]const u8{ "-wal", "-shm", "-journal" }) |suffix| {
+        const name = try mem.concat(gpa, u8, &.{ path, suffix });
+        defer gpa.free(name);
+        try deleteFileIfPresent(cwd, io, name);
+    }
+    try cwd.rename(copy_path, cwd, path, io);
+    try syncDirectoryOf(cwd, io, path);
+}
+
+/// Mode 0600, where files have a mode.
+const private_file: std.Io.File.Permissions = if (std.Io.File.Permissions.has_executable_bit)
+    .fromMode(0o600)
+else
+    .default_file;
+
+/// `filename` as a URI that `sqlite3_open_v2` reads, with `query` after it.
+fn fileUriAlloc(gpa: mem.Allocator, filename: []const u8, query: []const u8) error{OutOfMemory}![:0]u8 {
+    var uri: std.Io.Writer.Allocating = .init(gpa);
+    defer uri.deinit();
+    const w = &uri.writer;
+    // An absolute path follows an empty authority.
+    w.writeAll(if (std.Io.Dir.path.isAbsolute(filename)) "file://" else "file:") catch return error.OutOfMemory;
+    if (builtin.os.tag == .windows and std.Io.Dir.path.isAbsolute(filename)) w.writeByte('/') catch return error.OutOfMemory;
+    std.Uri.Component.percentEncode(w, filename, isPathChar) catch return error.OutOfMemory;
+    w.writeAll(query) catch return error.OutOfMemory;
+    return uri.toOwnedSliceSentinel(0);
+}
+
+fn isPathChar(char: u8) bool {
+    return switch (char) {
+        'A'...'Z', 'a'...'z', '0'...'9', '-', '.', '_', '~', '/' => true,
+        else => false,
+    };
+}
+
+/// Locks the plain database for this connection and moves its write-ahead
+/// log into it.
+fn lockWithoutLog(source: Database, diagnostics: ?*Diagnostics) sqlite.Error!void {
+    try source.exec("PRAGMA temp_store = MEMORY; PRAGMA locking_mode = EXCLUSIVE", diagnostics);
+    const statement = try source.prepare("PRAGMA journal_mode = DELETE", .{}, diagnostics);
+    defer statement.finalize();
+    _ = try statement.step(diagnostics);
+    // SQLite answers with the mode it has. It keeps the log while another
+    // connection uses it.
+    const mode = try statement.getColumnText(0) orelse "";
+    if (!mem.eql(u8, mode, "delete")) return result.failWith(diagnostics, .busy, "another connection has the database open");
+    _ = try statement.step(diagnostics);
+    // With a journal on disk, the connection would delete the file of that
+    // name when it closes, which may be another connection's by then.
+    try source.exec("BEGIN EXCLUSIVE; COMMIT; PRAGMA journal_mode = MEMORY", diagnostics);
+}
+
+/// Copies `source` into the empty file `copy_path`, encrypted.
+fn writeCopy(
+    gpa: mem.Allocator,
+    io: std.Io,
+    source: Database,
+    copy_path: []const u8,
+    key: []const u8,
+    diagnostics: ?*Diagnostics,
+) OpenError!void {
+    if (key.len == 0) return result.failWith(diagnostics, .misuse, "the key is empty");
+    const query = try gpa.print("?vfs={s}&reserve={d}", .{ try vfs.find(null), vfs.reserved_bytes });
+    defer gpa.free(query);
+    const uri = try fileUriAlloc(gpa, copy_path, query);
+    defer gpa.free(uri);
+
+    const statement = try source.prepare("VACUUM INTO ?", .{}, diagnostics);
+    defer statement.finalize();
+    try statement.bindText(1, uri);
+
+    var request: vfs.Request = .{ .key = key, .seed = undefined };
+    defer std.crypto.secureZero(u8, &request.seed);
+    try io.randomSecure(&request.seed);
+    vfs.pending = &request;
+    defer vfs.pending = null;
+    _ = try statement.step(diagnostics);
+}
+
+/// Fails with `error.Corrupt` unless `copy` is whole and has the schema and
+/// the number of rows of `source`.
+fn checkCopy(source: Database, copy: Database, diagnostics: ?*Diagnostics) sqlite.Error!void {
+    {
+        const check = try copy.prepare("PRAGMA integrity_check", .{}, diagnostics);
+        defer check.finalize();
+        const has_row = try check.step(diagnostics);
+        const answer = if (has_row) try check.getColumnText(0) orelse "" else "";
+        if (!mem.eql(u8, answer, "ok")) return result.failWith(diagnostics, .corrupt, "the encrypted copy is damaged");
+    }
+
+    // Each row compares as a whole, since both databases quote it alike.
+    try compareRows(source, copy, "PRAGMA user_version", diagnostics);
+    try compareRows(source, copy, "PRAGMA application_id", diagnostics);
+    try compareRows(source, copy,
+        \\SELECT format('%Q %Q %Q %Q', type, name, tbl_name, sql) FROM sqlite_schema ORDER BY type, name
+    , diagnostics);
+
+    const tables = try source.prepare(
+        \\SELECT format('SELECT count(*) FROM "%w"', name) FROM sqlite_schema WHERE type = 'table' AND rootpage > 0
+    , .{}, diagnostics);
+    defer tables.finalize();
+    while (try tables.step(diagnostics)) {
+        try compareRows(source, copy, try tables.getColumnText(0) orelse "", diagnostics);
+    }
+}
+
+/// Fails with `error.Corrupt` unless `sql` gives the same first column in
+/// both databases.
+fn compareRows(source: Database, copy: Database, sql: []const u8, diagnostics: ?*Diagnostics) sqlite.Error!void {
+    const expected = try source.prepare(sql, .{}, diagnostics);
+    defer expected.finalize();
+    const actual = try copy.prepare(sql, .{}, diagnostics);
+    defer actual.finalize();
+    while (true) {
+        const has_row = try expected.step(diagnostics);
+        if (has_row != try actual.step(diagnostics)) break;
+        if (!has_row) return;
+        const expected_text = try expected.getColumnText(0) orelse "";
+        const actual_text = try actual.getColumnText(0) orelse "";
+        if (!mem.eql(u8, expected_text, actual_text)) break;
+    }
+    return result.failWith(diagnostics, .corrupt, "the encrypted copy differs from the database");
+}
+
+fn deleteFileIfPresent(dir: std.Io.Dir, io: std.Io, path: []const u8) std.Io.Dir.DeleteFileError!void {
+    dir.deleteFile(io, path) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => |e| return e,
+    };
+}
+
+/// Makes a rename in the directory of `path` survive a power failure.
+fn syncDirectoryOf(dir: std.Io.Dir, io: std.Io, path: []const u8) (std.Io.File.OpenError || std.Io.File.SyncError)!void {
+    // Windows has no way to sync a directory.
+    if (builtin.os.tag == .windows) return;
+    const parent = try dir.openFile(io, std.Io.Dir.path.dirname(path) orelse ".", .{});
+    defer parent.close(io);
+    try parent.sync(io);
+}
+
+const testing = std.testing;
+
+test {
+    _ = vfs;
+    _ = @import("encryption/Cipher.zig");
+}
+
+/// A database in a temporary directory, and what its files hold.
+const TestFiles = struct {
+    tmp: testing.TmpDir,
+    buffer: [128]u8 = undefined,
+
+    fn init() TestFiles {
+        return .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
+    }
+
+    fn cleanup(files: *TestFiles) void {
+        files.tmp.cleanup();
+    }
+
+    fn path(files: *TestFiles) [:0]const u8 {
+        return mem.printSentinel(&files.buffer, ".zig-cache/tmp/{s}/test.db", .{&files.tmp.sub_path}, 0) catch unreachable;
+    }
+
+    /// Whether any file of the directory holds `text`.
+    fn contain(files: *TestFiles, text: []const u8) !bool {
+        var entries = files.tmp.dir.iterate();
+        while (try entries.next(testing.io)) |entry| {
+            const bytes = try files.tmp.dir.readFileAlloc(testing.io, entry.name, testing.allocator, .unlimited);
+            defer testing.allocator.free(bytes);
+            if (mem.find(u8, bytes, text) != null) return true;
+        }
+        return false;
+    }
+
+    /// The caller owns the bytes.
+    fn read(files: *TestFiles, name: []const u8) ![]u8 {
+        return files.tmp.dir.readFileAlloc(testing.io, name, testing.allocator, .unlimited);
+    }
+
+    fn count(files: *TestFiles) !usize {
+        var n: usize = 0;
+        var entries = files.tmp.dir.iterate();
+        while (try entries.next(testing.io)) |_| n += 1;
+        return n;
+    }
+
+    /// Replaces the database by a plain one that `sql` makes. Returns its
+    /// path.
+    fn makePlain(files: *TestFiles, sql: [:0]const u8) ![:0]const u8 {
+        try deleteFileIfPresent(files.tmp.dir, testing.io, "test.db");
+        const db: Database = try .open(files.path(), .{}, null);
+        defer db.close();
+        try db.exec(sql, null);
+        return files.path();
+    }
+
+    fn hasFile(files: *TestFiles, name: []const u8) !bool {
+        _ = files.tmp.dir.statFile(testing.io, name, .{}) catch |err| switch (err) {
+            error.FileNotFound => return false,
+            else => |e| return e,
+        };
+        return true;
+    }
+};
+
+const test_key: [32]u8 = "0123456789abcdef0123456789abcdef".*;
+
+fn testScalar(db: Database, sql: []const u8) !i64 {
+    const statement = try db.prepare(sql, .{}, null);
+    defer statement.finalize();
+    try testing.expect(try statement.step(null));
+    return statement.getColumnInt(0);
+}
+
+test open {
+    var files: TestFiles = .init();
+    defer files.cleanup();
+    for ([_][:0]const u8{ "DELETE", "TRUNCATE", "PERSIST", "WAL" }) |mode| {
+        try deleteFileIfPresent(files.tmp.dir, testing.io, "test.db");
+        {
+            const db = try open(testing.io, files.path(), &test_key, .{}, null);
+            defer db.close();
+            var pragma: [64]u8 = undefined;
+            try db.exec(try mem.printSentinel(&pragma, "PRAGMA journal_mode = {s}", .{mode}, 0), null);
+            try db.exec(
+                \\CREATE TABLE secretname (id INTEGER PRIMARY KEY, body TEXT);
+                \\INSERT INTO secretname (body) VALUES ('xylophone');
+                \\INSERT INTO secretname (body) VALUES (hex(zeroblob(20000)));
+            , null);
+            try testing.expect(!try files.contain("xylophone"));
+            try testing.expect(!try files.contain("secretname"));
+            try testing.expect(!try files.contain("SQLite format 3"));
+        }
+        const db = try open(testing.io, files.path(), &test_key, .{}, null);
+        defer db.close();
+        try testing.expectEqual(1, try testScalar(db, "SELECT count(*) FROM secretname WHERE body = 'xylophone'"));
+        try testing.expectEqual(40000, try testScalar(db, "SELECT length(body) FROM secretname WHERE id = 2"));
+    }
+}
+
+test "open tells a wrong key and a plain database apart" {
+    var files: TestFiles = .init();
+    defer files.cleanup();
+    {
+        const db = try open(testing.io, files.path(), &test_key, .{}, null);
+        defer db.close();
+        try db.exec("CREATE TABLE note (body TEXT); INSERT INTO note VALUES ('kept')", null);
+    }
+    const before = try files.read("test.db");
+    defer testing.allocator.free(before);
+
+    var diagnostics: Diagnostics = .{};
+    defer diagnostics.deinit();
+    var wrong_key = test_key;
+    wrong_key[31] ^= 1;
+    try testing.expectError(error.WrongKey, open(testing.io, files.path(), &wrong_key, .{}, &diagnostics));
+    try testing.expectEqualStrings("the database is encrypted with another key", diagnostics.message);
+    try testing.expectError(error.Misuse, open(testing.io, files.path(), "", .{}, &diagnostics));
+    try testing.expectError(error.Misuse, open(testing.io, "", &test_key, .{}, &diagnostics));
+    {
+        // Without a key nothing reads and nothing writes.
+        const db: Database = try .open(files.path(), .{}, null);
+        defer db.close();
+        try testing.expect(try isEncrypted(db));
+        try testing.expectError(error.NotADatabase, db.exec("SELECT * FROM note", null));
+        try testing.expectError(error.NotADatabase, db.exec("PRAGMA journal_mode = WAL", null));
+        try testing.expectError(error.NotADatabase, db.exec("CREATE TABLE other (body TEXT)", null));
+        try testing.expectError(error.NotADatabase, db.exec("VACUUM", null));
+    }
+    const after = try files.read("test.db");
+    defer testing.allocator.free(after);
+    try testing.expectEqualSlices(u8, before, after);
+
+    _ = try files.makePlain("CREATE TABLE note (body TEXT)");
+    try testing.expectError(error.NotEncrypted, open(testing.io, files.path(), &test_key, .{}, &diagnostics));
+    try testing.expectEqualStrings("the database is not encrypted", diagnostics.message);
+    try files.tmp.dir.writeFile(testing.io, .{ .sub_path = "test.db", .data = "neither of the two, but a text" });
+    try testing.expectError(error.NotADatabase, open(testing.io, files.path(), &test_key, .{}, null));
+}
+
+test isEncrypted {
+    const memory: Database = try .open(":memory:", .{}, null);
+    defer memory.close();
+    try testing.expect(!try isEncrypted(memory));
+
+    var files: TestFiles = .init();
+    defer files.cleanup();
+    const plain: Database = try .open(files.path(), .{}, null);
+    defer plain.close();
+    try testing.expect(!try isEncrypted(plain));
+    try plain.exec("CREATE TABLE note (body TEXT)", null);
+    try testing.expect(!try isEncrypted(plain));
+}
+
+test "an encrypted connection writes nothing that is plain" {
+    var files: TestFiles = .init();
+    defer files.cleanup();
+    const db = try open(testing.io, files.path(), &test_key, .{}, null);
+    defer db.close();
+    try db.exec("CREATE TABLE note (body TEXT); INSERT INTO note VALUES ('kept')", null);
+
+    try testing.expectError(error.CannotOpen, db.exec("ATTACH '.zig-cache/tmp/other.db' AS other", null));
+    try testing.expectError(error.CannotOpen, db.exec("VACUUM INTO '.zig-cache/tmp/other.db'", null));
+    try testing.expectError(error.SqlLogic, db.exec("PRAGMA journal_mode = MEMORY", null));
+    try testing.expectError(error.SqlLogic, db.exec("PRAGMA main.journal_mode = off", null));
+    try db.exec("ATTACH ':memory:' AS other; CREATE TABLE other.note AS SELECT * FROM note; DETACH other", null);
+
+    // A page of another size would have no room that is left to the cipher.
+    try testing.expect(if (db.exec("PRAGMA page_size = 1024; VACUUM", null)) |_| false else |_| true);
+    try testing.expectEqual(4096, try testScalar(db, "PRAGMA page_size"));
+    try testing.expectEqual(1, try testScalar(db, "SELECT count(*) FROM note WHERE body = 'kept'"));
+    try db.exec("PRAGMA page_size = 4096; VACUUM", null);
+    try testing.expectEqual(1, try testScalar(db, "SELECT count(*) FROM note WHERE body = 'kept'"));
+
+    // A sort and a transaction that do not fit in the cache.
+    try db.exec(
+        \\PRAGMA cache_size = 5;
+        \\BEGIN;
+        \\WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000)
+        \\INSERT INTO note SELECT 'xylophone' || hex(randomblob(200)) FROM n;
+        \\SAVEPOINT part;
+        \\UPDATE note SET body = body || 'x';
+        \\CREATE INDEX note_body ON note (body);
+        \\ROLLBACK TO part;
+        \\CREATE TABLE sorted AS SELECT body FROM note ORDER BY body DESC;
+    , null);
+    try testing.expect(!try files.contain("xylophone"));
+    try db.exec("COMMIT; PRAGMA journal_mode = WAL; UPDATE note SET body = body || 'x'", null);
+    try testing.expect(!try files.contain("xylophone"));
+    try testing.expectEqual(3001, try testScalar(db, "SELECT count(*) FROM sorted"));
+}
+
+fn testCount(io: std.Io, path: [:0]const u8, transactions: usize) !void {
+    const db = try open(io, path, &test_key, .{}, null);
+    defer db.close();
+    db.setBusyTimeout(.fromSeconds(20));
+    for (0..transactions) |_| {
+        try db.exec("BEGIN IMMEDIATE; UPDATE counter SET n = n + 1; UPDATE pad SET body = randomblob(3000); COMMIT", null);
+        // Both rows are of one transaction, whoever made it.
+        try testing.expectEqual(0, try testScalar(db, "SELECT max(n) - min(n) FROM counter"));
+    }
+}
+
+fn testCheckpoints(db: Database, n: usize) !void {
+    for (0..n) |_| db.exec("PRAGMA wal_checkpoint(PASSIVE)", null) catch |err| switch (err) {
+        error.Busy, error.Locked => {},
+        else => return err,
+    };
+}
+
+test "threads share an encrypted database" {
+    var files: TestFiles = .init();
+    defer files.cleanup();
+    for ([_][:0]const u8{ "DELETE", "WAL" }) |mode| {
+        const db = try open(testing.io, files.path(), &test_key, .{}, null);
+        defer db.close();
+        var pragma: [64]u8 = undefined;
+        try db.exec(try mem.printSentinel(&pragma, "PRAGMA journal_mode = {s}", .{mode}, 0), null);
+        try db.exec(
+            \\DROP TABLE IF EXISTS counter;
+            \\DROP TABLE IF EXISTS pad;
+            \\CREATE TABLE counter (id INTEGER PRIMARY KEY, n INTEGER);
+            \\CREATE TABLE pad (id INTEGER PRIMARY KEY, body BLOB);
+            \\INSERT INTO counter VALUES (1, 0), (100, 0);
+            \\INSERT INTO pad VALUES (1, NULL), (2, NULL), (3, NULL);
+        , null);
+        var threads: [4]std.Thread = undefined;
+        var failures: [threads.len]?anyerror = @splat(null);
+        for (&threads, &failures) |*thread, *failure| thread.* = try .spawn(.{}, struct {
+            fn run(path: [:0]const u8, out: *?anyerror) void {
+                testCount(testing.io, path, 40) catch |err| {
+                    out.* = err;
+                };
+            }
+        }.run, .{ files.path(), failure });
+        // The checkpoints of this connection run beside the writers.
+        const checkpoints = testCheckpoints(db, 40);
+        for (threads) |thread| thread.join();
+        try checkpoints;
+        for (failures) |failure| if (failure) |err| return err;
+        try testing.expectEqual(4 * 40, try testScalar(db, "SELECT n FROM counter WHERE id = 100"));
+        try testing.expectEqual(1, try testScalar(db, "SELECT count(*) FROM pragma_integrity_check WHERE integrity_check = 'ok'"));
+    }
+}
+
+test encryptFile {
+    var files: TestFiles = .init();
+    defer files.cleanup();
+    for ([_][:0]const u8{ "DELETE", "WAL" }) |mode| {
+        {
+            const db: Database = try .open(try files.makePlain(""), .{}, null);
+            defer db.close();
+            var sql: [64]u8 = undefined;
+            try db.exec(try mem.printSentinel(&sql, "PRAGMA journal_mode = {s}", .{mode}, 0), null);
+            try db.exec(
+                \\PRAGMA user_version = 7;
+                \\PRAGMA application_id = 99;
+                \\CREATE TABLE "the ""secretname""" (id INTEGER PRIMARY KEY, body TEXT);
+                \\CREATE INDEX body_index ON "the ""secretname""" (body);
+                \\CREATE TABLE empty (a, b, PRIMARY KEY (a, b)) WITHOUT ROWID;
+                \\CREATE VIEW all_bodies AS SELECT body FROM "the ""secretname""";
+                \\INSERT INTO "the ""secretname""" VALUES (5, 'xylophone'), (900, hex(zeroblob(20000)));
+            , null);
+        }
+        // The search finds the words in a database that is plain.
+        try testing.expect(try files.contain("xylophone"));
+        try testing.expect(try files.contain("secretname"));
+        // What an earlier call left.
+        try files.tmp.dir.writeFile(testing.io, .{ .sub_path = "test.db-encrypting", .data = "a part of a copy" });
+        try files.tmp.dir.writeFile(testing.io, .{ .sub_path = "test.db-encrypting-journal", .data = "and its journal" });
+
+        try encryptFile(testing.allocator, testing.io, files.path(), &test_key, null);
+        try testing.expect(!try files.contain("xylophone"));
+        try testing.expect(!try files.contain("secretname"));
+        try testing.expectEqual(1, try files.count());
+        const stat = try files.tmp.dir.statFile(testing.io, "test.db", .{});
+        if (std.Io.File.Permissions.has_executable_bit) try testing.expectEqual(0o600, stat.permissions.toMode() & 0o777);
+
+        const db = try open(testing.io, files.path(), &test_key, .{}, null);
+        defer db.close();
+        try testing.expectEqual(7, try testScalar(db, "PRAGMA user_version"));
+        try testing.expectEqual(99, try testScalar(db, "PRAGMA application_id"));
+        try testing.expectEqual(5, try testScalar(db, "SELECT id FROM \"the \"\"secretname\"\"\" WHERE body = 'xylophone'"));
+        try testing.expectEqual(40000, try testScalar(db, "SELECT max(length(body)) FROM all_bodies"));
+        try testing.expectEqual(4, try testScalar(db, "SELECT count(*) FROM sqlite_schema"));
+
+        // The second call finds nothing to do.
+        const before = try files.read("test.db");
+        defer testing.allocator.free(before);
+        try encryptFile(testing.allocator, testing.io, files.path(), &test_key, null);
+        const after = try files.read("test.db");
+        defer testing.allocator.free(after);
+        try testing.expectEqualSlices(u8, before, after);
+    }
+}
+
+test "encryptFile takes in a transaction that a crash cut off" {
+    const gpa = testing.allocator;
+    for ([_][:0]const u8{ "DELETE", "WAL" }) |mode| {
+        var files: TestFiles = .init();
+        defer files.cleanup();
+        // Copies of the files of a connection that is still open are what a
+        // crash leaves.
+        var database: []u8 = &.{};
+        defer gpa.free(database);
+        var log: []u8 = &.{};
+        defer gpa.free(log);
+        const is_wal = mem.eql(u8, mode, "WAL");
+        const log_name = if (is_wal) "test.db-wal" else "test.db-journal";
+        {
+            const db: Database = try .open(try files.makePlain(""), .{}, null);
+            defer db.close();
+            var sql: [64]u8 = undefined;
+            try db.exec(try mem.printSentinel(&sql, "PRAGMA journal_mode = {s}", .{mode}, 0), null);
+            try db.exec(
+                \\CREATE TABLE note (id INTEGER PRIMARY KEY, body TEXT);
+                \\WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200)
+                \\INSERT INTO note (body) SELECT hex(zeroblob(400)) FROM n;
+                \\PRAGMA cache_size = 5;
+                \\BEGIN;
+                \\UPDATE note SET body = 'never committed' || body;
+            , null);
+            database = try files.read("test.db");
+            log = try files.read(log_name);
+            try testing.expect(log.len > 4096);
+            try testing.expect(try files.contain("never committed"));
+        }
+        try files.tmp.dir.writeFile(testing.io, .{ .sub_path = "test.db", .data = database });
+        try files.tmp.dir.writeFile(testing.io, .{ .sub_path = log_name, .data = log });
+
+        try encryptFile(gpa, testing.io, files.path(), &test_key, null);
+        try testing.expectEqual(1, try files.count());
+        const db = try open(testing.io, files.path(), &test_key, .{}, null);
+        defer db.close();
+        try testing.expectEqual(200, try testScalar(db, "SELECT count(*) FROM note WHERE body = hex(zeroblob(400))"));
+    }
+}
+
+test "encryptFile waits for no other connection" {
+    var files: TestFiles = .init();
+    defer files.cleanup();
+    const other: Database = try .open(try files.makePlain("PRAGMA journal_mode = WAL; CREATE TABLE note (body TEXT)"), .{}, null);
+    defer other.close();
+    try testing.expectEqual(0, try testScalar(other, "SELECT count(*) FROM note"));
+    try testing.expectError(error.Busy, encryptFile(testing.allocator, testing.io, files.path(), &test_key, null));
+    try testing.expect(!try files.hasFile("test.db-encrypting"));
+    try other.exec("INSERT INTO note VALUES ('kept')", null);
+
+    try other.exec("PRAGMA journal_mode = DELETE; BEGIN; SELECT * FROM note", null);
+    try testing.expectError(error.Busy, encryptFile(testing.allocator, testing.io, files.path(), &test_key, null));
+    try other.exec("COMMIT", null);
+    try testing.expectEqual(1, try testScalar(other, "SELECT count(*) FROM note WHERE body = 'kept'"));
+    try testing.expect(!try isEncrypted(other));
+}
+
+test "encryptFile follows a link and takes any name" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var files: TestFiles = .init();
+    defer files.cleanup();
+    _ = try files.makePlain("CREATE TABLE note (body TEXT); INSERT INTO note VALUES ('kept')");
+    const name = "a ?mode=memory&#%41 ü.db";
+    try files.tmp.dir.rename("test.db", files.tmp.dir, name, testing.io);
+    try files.tmp.dir.symLink(testing.io, name, "test.db", .{});
+
+    try encryptFile(testing.allocator, testing.io, files.path(), &test_key, null);
+    try testing.expectEqual(2, try files.count());
+    var target: [64]u8 = undefined;
+    try testing.expectEqualStrings(name, target[0..try files.tmp.dir.readLink(testing.io, "test.db", &target)]);
+    const db = try open(testing.io, files.path(), &test_key, .{}, null);
+    defer db.close();
+    try testing.expectEqual(1, try testScalar(db, "SELECT count(*) FROM note WHERE body = 'kept'"));
+}
+
+test "encryptFile refuses what it cannot encrypt" {
+    var files: TestFiles = .init();
+    defer files.cleanup();
+    try testing.expectError(error.CannotOpen, encryptFile(testing.allocator, testing.io, files.path(), &test_key, null));
+    try files.tmp.dir.writeFile(testing.io, .{ .sub_path = "test.db", .data = &@as([5000]u8, @splat('x')) });
+    try testing.expectError(error.NotADatabase, encryptFile(testing.allocator, testing.io, files.path(), &test_key, null));
+    _ = try files.makePlain("CREATE TABLE note (body TEXT)");
+    try testing.expectError(error.Misuse, encryptFile(testing.allocator, testing.io, files.path(), "", null));
+    try testing.expectEqual(1, try files.count());
+}

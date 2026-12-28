@@ -125,6 +125,9 @@ in full.
 - **Checked statements.** `sqlite.query` checks the values of each call
   against the SQL text at compile time and reads rows into Zig types in one
   call.
+- **Encrypted databases.** `sqlite.encryption.open` opens a database whose
+  files are encrypted with a key, and `sqlite.encryption.encryptFile`
+  encrypts one that is plain.
 - **The C API.** `sqlite.c` is `sqlite3.h` translated to Zig, for anything
   the Zig layer does not bind yet. `src/upstream.zig` lists every
   declaration in `sqlite3.h` and what stands for it in Zig.
@@ -185,6 +188,33 @@ and an arena frees them together.
 [docs/checked-statements.md](docs/checked-statements.md) covers the rest:
 how the compiler reads SQL text, enums in typed markers, reading secrets,
 compile errors, performance, and what comes from zig-sqlite.
+
+## Encrypted databases
+
+```zig
+const db = try sqlite.encryption.open(io, "notes.db", &key, .{}, &diagnostics);
+defer db.close();
+```
+
+The connection is a `Database` like any other. The database, its write-ahead
+log and its rollback journal are encrypted with AEGIS-256, and temporary data
+stays in memory. The key is 32 random bytes that you keep somewhere safe. A
+password is no key, because it can be guessed: derive a key from it with
+`std.crypto.pwhash.argon2` first.
+
+- A wrong key is `error.WrongKey`, and a plain database is
+  `error.NotEncrypted`.
+- A changed byte in a file is `error.InputOutput` with the code
+  `io_error_data`, and never wrong data.
+- `encryptFile` encrypts a plain database in place. A crash at any moment
+  leaves a whole database, plain or encrypted.
+- `isEncrypted` tells whether the file under a connection from
+  `Database.open` is encrypted.
+
+[docs/encryption.md](docs/encryption.md) describes the files and says what
+the encryption does not protect. The most important limits: a key beside the
+database protects nothing, and someone who can write to the disk can put an
+older copy of the file back.
 
 ## Compile options
 

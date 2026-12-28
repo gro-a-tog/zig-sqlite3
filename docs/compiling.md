@@ -31,6 +31,17 @@ there, such as `HAVE_USLEEP`, `HAVE_FDATASYNC` and `HAVE_PREAD`. With them,
 SQLite uses those functions instead of its fallbacks. The list follows the
 checks in `autosetup/sqlite-config.tcl` of the release's autoconf archive.
 
+## The cipher
+
+`src/encryption/aegis256.zig` is compiled apart from the module, always with
+`-Doptimize=fast`. In a debug build of the module AEGIS-256 takes 90 µs for a
+page of 4096 bytes and not 0.4 µs, which makes a program slow to work on.
+
+For an x86-64 target without the AES instructions, such as the baseline
+processor, the build compiles the file a second time with them.
+`src/encryption/Cipher.zig` asks the processor and chooses one of the two.
+[encryption.md](encryption.md) has the times.
+
 ## Settings left at their defaults
 
 Other options stay at SQLite's defaults, because a program can choose them

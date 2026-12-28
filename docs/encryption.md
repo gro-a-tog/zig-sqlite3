@@ -1,0 +1,211 @@
+# Encrypted databases
+
+`sqlite.encryption` opens databases whose files are encrypted. This document
+is for users who want to know what the encryption covers and for
+contributors who change it. It describes what is protected and what is not,
+the three files, and the reasons for the choices.
+
+## What it does
+
+`encryption.open` puts a VFS between SQLite and the VFS that keeps the
+files. SQLite works with plain pages in memory. The VFS encrypts each page
+when SQLite writes it and decrypts it when SQLite reads it. So every table,
+index, name and statement in the file is covered, and no SQL text changes.
+
+The VFS encrypts the three files that SQLite writes for a database:
+
+- the database
+- the write-ahead log, `-wal`
+- the rollback journal, `-journal`
+
+SQLite writes other files for temporary tables, large sorts, `VACUUM` and
+savepoints. An encrypted connection sets `PRAGMA temp_store = MEMORY`, which
+keeps all of that in memory, and the VFS refuses to open any such file.
+
+The shared memory of the write-ahead log, `-shm`, holds page numbers and
+checksums of the encrypted log, and no content.
+
+## What it protects against, and what it does not
+
+Someone who gets the files, and not the key, cannot read them. If they
+change, move or swap bytes, SQLite reports `error.InputOutput` with the code
+`io_error_data` when it reads the place, and never returns wrong data.
+
+These limits remain:
+
+- **The key is as secret as the data.** A key in a file beside the database
+  protects nothing from someone who takes both.
+- **Old copies are valid.** Someone who can write to the disk can put back
+  an older copy of the whole file, or an older copy of one page. The newer
+  data is lost then, and nothing reports it when a whole file was put back.
+- **The end of a log can be cut off.** After a crash SQLite reads the log up
+  to the first frame that is not whole. A changed byte there ends the log,
+  as it does in SQLite, so the transactions after it are lost.
+- **Sizes and times are visible.** The files show how many pages there are,
+  which pages a transaction changed, the page size and the format version.
+- **Memory is not protected.** The pages in SQLite's cache and the keys are
+  plain while the database is open. The system may write memory to swap.
+- **Blocks that were free stay on the disk.** `encryptFile` deletes the
+  plain files. Their content stays in the free blocks of the disk until
+  something overwrites them. On a solid state disk only a trim removes it.
+
+## What an encrypted connection refuses
+
+- `ATTACH` of a file and `VACUUM INTO` a file fail with `error.CannotOpen`,
+  since there is no way to give the other file a key. `ATTACH ':memory:'`
+  works.
+- `PRAGMA journal_mode = MEMORY` and `OFF` fail with `error.SqlLogic`. The
+  section on free pages gives the reason.
+- `VACUUM` to another page size fails and leaves the database as it was.
+- Memory-mapped reads stay off, since a map would show SQLite the encrypted
+  pages.
+
+## An existing database
+
+`encryptFile` turns a plain database into an encrypted one:
+
+1. It locks the database for itself and moves the write-ahead log into it.
+   It fails with `error.Busy` when another connection is open.
+2. It creates `<name>-encrypting` with mode 0600 and copies the database
+   into it with `VACUUM INTO`.
+3. It opens the copy with the key, runs `PRAGMA integrity_check`, and
+   compares the schema and the number of rows of each table.
+4. It syncs the copy, deletes what is left of the old log and journal,
+   renames the copy over the database, and syncs the directory.
+
+The plain database is whole until the rename and the encrypted one is whole
+after it. When the process dies in between, the next call deletes the
+unfinished copy and starts again. The disk needs room for both files.
+
+A program that opens the encrypted file with plain SQLite gets
+`error.NotADatabase` at its first statement and changes nothing.
+
+## The cipher
+
+The cipher is AEGIS-256 from `std.crypto.aead.aegis`. It has a nonce of 32
+bytes and a tag of 16. Each write draws a new random nonce, so the nonce has
+to be long enough that two never meet in the life of a file. That rules out
+AES-GCM with its 12 bytes.
+
+XChaCha20-Poly1305, with 24 bytes, was the other candidate. This is the time
+for one page of 4096 bytes on an AMD64 processor, the median of 9 runs:
+
+| | AEGIS-256 | XChaCha20-Poly1305 |
+|---|---|---|
+| encrypt, with AES instructions | 0.40 µs | 3.84 µs |
+| decrypt, with AES instructions | 0.43 µs | 3.87 µs |
+| encrypt, without them | 36.4 µs | 8.2 µs |
+| decrypt, without them | 34.5 µs | 8.2 µs |
+
+Nearly every processor in use has the instructions. On x86-64 the build
+compiles the cipher twice and chooses at run time, so a program built for
+the baseline processor uses them too. On other processors the target of the
+build decides.
+
+The nonces come from `std.Random.DefaultCsprng`, which each connection seeds
+from the system with `std.Io.randomSecure`.
+
+### Keys
+
+HKDF-SHA256 derives every key from the caller's key:
+
+| Key | Info string |
+|---|---|
+| pages, log frames and journal records, and the 4 bytes that check a key | `zig-sqlite3 page` and the 8 bytes of salt in the database |
+| journal headers | `zig-sqlite3 journal header` |
+
+A new database draws a new salt, so two databases with one key share no page
+key.
+
+### What a tag covers
+
+Besides the encrypted bytes, each tag covers the kind of the block, its
+place, and the bytes beside it that stay plain. A page that is moved to
+another place, or that comes from another file, does not open.
+
+| Kind | Place |
+|---|---|
+| page of the database | page number |
+| frame of the log | offset in the file |
+| record of the journal | offset in the file |
+| header of the journal | offset in the file |
+
+## The database file
+
+SQLite reserves 48 bytes at the end of each page for the VFS, with
+`SQLITE_FCNTL_RESERVE_BYTES`. A page of 4096 bytes is stored as
+
+| Bytes | Content |
+|---|---|
+| 0–4047 | the page, encrypted |
+| 4048–4079 | the nonce |
+| 4080–4095 | the tag |
+
+The first 24 bytes of page 1 stay plain, since SQLite reads them before it
+holds a lock:
+
+| Bytes | Content |
+|---|---|
+| 0–3 | `b5 5a 53 31`, in the place of "SQLite format 3" |
+| 4–11 | the salt |
+| 12–15 | the check of the key |
+| 16–23 | the page size, the format versions and the reserved bytes, as SQLite writes them |
+
+A wrong key fails the check, so `open` returns `error.WrongKey` before it
+reads a page.
+
+### Free pages
+
+SQLite does not write a page that it has put on the list of free pages, so a
+crash can leave anything in one. It reads such a page all the same in a few
+cases, such as a backup. A page whose tag does not match is therefore looked
+up in that list, as it was before the transaction under way. A free page
+reads as zeros, and any other is damage.
+
+That state is in the log or in the rollback journal, which is why a journal
+in memory is refused.
+
+## The write-ahead log
+
+The header is SQLite's, with the version `0x5a533101`. A SQLite without this
+VFS does not know that version, and refuses the log instead of taking it for
+an empty one.
+
+SQLite writes the header of a frame and then its page. The VFS holds the
+header back and writes both at once:
+
+| Bytes | Content |
+|---|---|
+| 0–15 | the page number, the size of the database after a commit, and the salts of the log |
+| 16–23 | SQLite's checksums, encrypted |
+| 24– | the page, encrypted, then the nonce and the tag |
+
+The checksums would tell whether two pages are equal, so they are encrypted
+with the page.
+
+After a crash SQLite reads the log from its start. A frame that does not
+open then reads as zeros, which SQLite takes for the end of the log. In all
+other reads such a frame is damage.
+
+## The rollback journal
+
+A header takes the first 77 bytes of a sector of 512 bytes. It has SQLite's
+28 bytes with the magic number `00 5a 53 31 6a 72 6e 6c`, one byte that
+tells whether the records were synced before they were counted, a nonce and a
+tag. The leading zero tells a SQLite without this VFS that there is nothing
+to roll back, so it leaves the file alone.
+
+A record has the page number in the clear and then the page and SQLite's
+checksum, encrypted, with a nonce and a tag in the 48 reserved bytes. It has
+the size that SQLite gives it.
+
+A record that does not open is damage when it was synced, or when the
+connection wrote it itself. Otherwise it is where a power failure cut the
+journal off, before SQLite changed the database.
+
+## Damage and SQLite's cache
+
+A read that finds damage returns `SQLITE_IOERR_DATA`, as SQLite's own
+`ext/misc/cksumvfs.c` does. The code has to be one of the I/O errors: SQLite
+empties its cache after a rollback that failed with one, and keeps the
+changed pages after any other error.

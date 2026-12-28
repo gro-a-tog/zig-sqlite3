@@ -81,6 +81,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "c", .module = c_mod }},
     });
     sqlite_mod.linkLibrary(lib);
+    addCipher(b, sqlite_mod, target);
 
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = sqlite_mod })).step);
@@ -101,6 +102,25 @@ pub fn build(b: *std.Build) void {
         .name = "upstream",
         .root_module = upstream_mod,
     })).step);
+
+    // Encrypted databases on a disk that fails. Each part takes seconds, so
+    // they are programs that run side by side.
+    for ([_]struct { name: []const u8, filters: []const []const u8 }{
+        .{ .name = "encryption-plain", .filters = &.{"a plain database"} },
+        .{ .name = "encryption-crash", .filters = &.{"an encrypted database"} },
+        .{ .name = "encryption-damage", .filters = &.{"damage:"} },
+    }) |part| {
+        test_step.dependOn(&b.addRunArtifact(b.addTest(.{
+            .name = part.name,
+            .filters = part.filters,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("test/encryption.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "sqlite", .module = sqlite_mod }},
+            }),
+        })).step);
+    }
 
     // Mistakes that must not compile, each with text its error must hold.
     const compile_errors = [_]struct { file: []const u8, message: []const u8 }{
@@ -199,6 +219,41 @@ pub fn build(b: *std.Build) void {
     lint.has_side_effects = true;
     const lint_step = b.step("lint", "Check the code against the conventions std follows");
     lint_step.dependOn(&lint.step);
+}
+
+/// Adds the cipher of `src/encryption.zig` as objects of their own. They are
+/// optimized in every build, since a page takes 200 times as long otherwise.
+fn addCipher(b: *std.Build, sqlite_mod: *std.Build.Module, target: std.Build.ResolvedTarget) void {
+    const cpu = target.result.cpu;
+    // A build for any x86_64 processor gets a second object for the ones with
+    // AES, which almost all are, and chooses between the two as it runs.
+    const has_accelerated = cpu.arch == .x86_64 and !(cpu.has(.x86, .aes) and cpu.has(.x86, .avx));
+
+    const encryption_options = b.addOptions();
+    encryption_options.addOption(bool, "has_accelerated", has_accelerated);
+    sqlite_mod.addOptions("encryption_options", encryption_options);
+
+    sqlite_mod.addObject(cipherObject(b, target, ""));
+    if (has_accelerated) {
+        var query = target.query;
+        query.cpu_features_add.addFeature(@backingInt(std.Target.x86.Feature.aes));
+        query.cpu_features_add.addFeature(@backingInt(std.Target.x86.Feature.avx));
+        sqlite_mod.addObject(cipherObject(b, b.resolveTargetQuery(query), "_aesni"));
+    }
+}
+
+fn cipherObject(b: *std.Build, target: std.Build.ResolvedTarget, suffix: []const u8) *std.Build.Step.Compile {
+    const options = b.addOptions();
+    options.addOption([]const u8, "suffix", suffix);
+    const mod = b.createModule(.{
+        .root_source_file = b.path("src/encryption/aegis256.zig"),
+        .target = target,
+        .optimize = .fast,
+        // A program may link the objects into a shared library.
+        .pic = true,
+    });
+    mod.addOptions("build_options", options);
+    return b.addObject(.{ .name = b.fmt("aegis256{s}", .{suffix}), .root_module = mod });
 }
 
 /// The files under `examples/`, sorted.

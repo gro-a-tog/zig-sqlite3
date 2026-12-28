@@ -1,10 +1,9 @@
 # Design of the bindings
 
-This document is for contributors. It describes the two layers of the
-module, how a Zig name relates to its C name, the rules the Zig layer
+This document is for contributors. It describes the layers of the module, how a Zig name relates to its C name, the rules the Zig layer
 follows, the std code each choice is modeled on, and what the tests check.
 
-## The two layers
+## The layers
 
 `sqlite.c` is the raw layer. It is `sqlite3.h` of the pinned SQLite commit,
 translated during the build by the
@@ -22,6 +21,12 @@ a hole in the Zig layer, and the fix belongs in the layer.
 declarations of the bindings and no C function. It wraps no C function
 either, so `src/upstream.zig` does not list it.
 [checked-statements.md](checked-statements.md) describes it.
+
+`sqlite.encryption` opens databases whose files are encrypted. Its public
+functions are part of the Zig layer. Under them, `src/encryption/vfs.zig` is
+a VFS written against `sqlite3.h`. It is private, because a VFS as a public
+interface would be an interface of this layer's own, and because it serves
+one purpose. [encryption.md](encryption.md) describes it.
 
 ## How a Zig name relates to its C name
 
@@ -167,11 +172,16 @@ file before you change the code that follows it.
 | A function that tells whether a statement returns a row is `hasRow`, as a function of std that tells whether something has a part is `hasX`. | `std/zig/Zoir.zig`, `hasCompileErrors`, and `std/fmt.zig`, `hasUnusedArgs` |
 | An iterator's `next` returns an error union of an optional, and null again after the last item. Its twin that copies is `nextAlloc`. | `std/Io/Dir.zig`, `Iterator.next`, and `std/json/Scanner.zig`, `nextAlloc` |
 | Values read into Zig types with an allocator are the caller's to free, all at once with an arena. | `std/json/static.zig`, `parseFromSliceLeaky`, and `std/zon/parse.zig`, `fromSlice` |
+| An encrypted block has its nonce and tag beside it, and a function that finds a wrong tag returns an error and wipes what it decrypted. | `std/crypto/tls/Client.zig` and `std/crypto/aegis.zig`, `decrypt` |
+| Keys are derived with an info string of their own. | `std/crypto/hkdf.zig` and `std/crypto/tls.zig`, `hkdfExpandLabel` |
+| A processor's features are read with CPUID at run time. | `std/zig/system/x86.zig`, `detectFeatures` |
+| A file is replaced by a new one that is written beside it and renamed. | `std/Io/File/Atomic.zig`, `replace` |
+| Failures of a function that opens a file join the errors of its parts. | `std/Io/Dir.zig`, `ReadFileAllocError` |
 | A copy that may hold a secret is memory the caller owns and wipes with `std.crypto.secureZero`, and a read that fails overwrites what it already copied. | `std/crypto.zig`, `secureZero`, and `std/crypto/aes_gcm.zig`, `decrypt` |
 
 ## Tests
 
-`zig build test` runs four groups:
+`zig build test` runs five groups:
 
 - **The unit tests in `src/`.** They open databases in memory and in
   temporary directories under `.zig-cache/tmp`. The tests of
@@ -202,6 +212,14 @@ file before you change the code that follows it.
   - a value of another enum for a marker that names an enum, and an enum
     literal for one
   - SQL text that holds two statements
+- **The trials of encrypted databases in `test/encryption.zig`.** A disk in
+  memory loses power, loses the process, fills up, or fails one write after
+  another while a random workload runs. After each, the database has to be one
+  that the workload committed, and SQLite's log may not tell of damage. The
+  same trials run on a plain database, which shows that the disk keeps
+  SQLite's rules. Other tests change each byte of the three files and expect
+  an error. A trial that fails prints its seed, and the test runs it again
+  when the test program gets `--seed=<seed>`.
 - **The check on `examples/`.** `test/examples.zig` checks that the
   examples use only the Zig layer. The step also builds each example and
   `test/measure_query.zig`.

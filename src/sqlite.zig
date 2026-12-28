@@ -19,6 +19,9 @@ pub const Diagnostics = @import("Diagnostics.zig");
 /// types. It wraps no C function, so `src/upstream.zig` does not list it.
 pub const query = @import("query.zig");
 
+/// Databases whose files are encrypted. It wraps no C function either.
+pub const encryption = @import("encryption.zig");
+
 /// The version of SQLite in `sqlite3.h`, which is the version this module
 /// compiles. `SQLITE_VERSION_NUMBER`.
 pub const version: std.SemanticVersion = versionFromNumber(c.SQLITE_VERSION_NUMBER);
@@ -528,6 +531,7 @@ test {
     testing.refAllDecls(Database);
     testing.refAllDecls(Statement);
     testing.refAllDecls(Diagnostics);
+    _ = encryption;
 }
 
 test version {
