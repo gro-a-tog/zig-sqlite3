@@ -816,7 +816,10 @@ const Log = struct {
         /// The header of the frame at this offset, whose page SQLite writes
         /// next.
         header: u64,
-        /// The opened frame at this offset.
+        /// The opened frame at this offset, whose header SQLite writes again
+        /// next. SQLite holds the lock for writing then. At any other time
+        /// another connection may start the log again and put another frame
+        /// there, so no read takes a frame from here.
         frame: u64,
     };
 
@@ -882,9 +885,10 @@ const Log = struct {
             break :size log.page_size orelse return c.SQLITE_IOERR_READ;
         };
         const position = locate(page_size, offset) orelse return c.SQLITE_IOERR_READ;
+        const is_whole = buffer.len == frame_header_len + page_size;
         if (position.start + buffer.len > frame_header_len + page_size) return c.SQLITE_IOERR_READ;
 
-        if (log.is_recovering and buffer.len == frame_header_len + page_size) {
+        if (log.is_recovering and is_whole) {
             const code = log.base.read(buffer, offset);
             if (code != c.SQLITE_OK) return code;
             if (!log.unsealFrame(buffer, offset)) @memset(buffer, 0);
@@ -893,6 +897,9 @@ const Log = struct {
         const code = log.loadFrame(page_size, position.frame);
         if (code != c.SQLITE_OK) return code;
         @memcpy(buffer, log.buffer.bytes[position.start..][0..buffer.len]);
+        // After a transaction wrote over one of its own frames, SQLite reads
+        // each later frame whole and writes its header again.
+        if (is_whole) log.held = .{ .frame = position.frame };
         return c.SQLITE_OK;
     }
 
@@ -908,8 +915,6 @@ const Log = struct {
         if (position.start == 0 and bytes.len == frame_header_len) {
             if (log.held == .header) return log.abandonHeader(c.SQLITE_IOERR_WRITE);
             const frame = log.buffer.get(frame_header_len + page_size) catch return c.SQLITE_NOMEM;
-            // After a transaction wrote over one of its own frames, SQLite
-            // reads each later frame and writes its header again.
             const is_held = log.held == .frame and log.held.frame == offset;
             @memcpy(frame[0..frame_header_len], bytes);
             if (is_held) return log.writeFrame(frame, offset);
@@ -1023,13 +1028,11 @@ const Log = struct {
 
     /// Reads and opens the frame at `offset` into `buffer`.
     fn loadFrame(log: *Log, page_size: usize, offset: u64) c_int {
-        if (log.held == .frame and log.held.frame == offset) return c.SQLITE_OK;
         log.held = .nothing;
         const frame = log.buffer.get(frame_header_len + page_size) catch return c.SQLITE_NOMEM;
         const code = log.base.read(frame, offset);
         if (code != c.SQLITE_OK) return code;
         if (!log.unsealFrame(frame, offset)) return reportDamage("the write-ahead log is damaged at %llu", offset);
-        log.held = .{ .frame = offset };
         return c.SQLITE_OK;
     }
 

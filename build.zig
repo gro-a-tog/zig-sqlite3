@@ -122,6 +122,29 @@ pub fn build(b: *std.Build) void {
         })).step);
     }
 
+    // Processes that share an encrypted database.
+    const connection = b.addExecutable(.{
+        .name = "connection",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/connection.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "sqlite", .module = sqlite_mod }},
+        }),
+    });
+    const processes_options = b.addOptions();
+    processes_options.addOptionPath("connection", connection.getEmittedBin());
+    const processes = b.addTest(.{
+        .name = "encryption-processes",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/processes.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    processes.root_module.addOptions("build_options", processes_options);
+    test_step.dependOn(&b.addRunArtifact(processes).step);
+
     // Mistakes that must not compile, each with text its error must hold.
     const compile_errors = [_]struct { file: []const u8, message: []const u8 }{
         .{ .file = "bind_unsigned_64", .message = "Statement.bind cannot bind a u64, which may not fit an i64; cast it to i64 first" },

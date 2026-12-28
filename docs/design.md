@@ -220,6 +220,10 @@ file before you change the code that follows it.
   SQLite's rules. Other tests change each byte of the three files and expect
   an error. A trial that fails prints its seed, and the test runs it again
   when the test program gets `--seed=<seed>`.
+- **The processes in `test/processes.zig`.** Each is a `test/connection.zig`
+  that holds one connection and runs the SQL it is sent. SQLite's locks belong
+  to a process, so connections in one process do not show all of what two
+  programs may meet.
 - **The check on `examples/`.** `test/examples.zig` checks that the
   examples use only the Zig layer. The step also builds each example and
   `test/measure_query.zig`.

@@ -1266,3 +1266,51 @@ test "damage: a file that is cut short is found" {
         try testing.expect(if (readAll(db)) |_| false else |err| err == error.InputOutput or err == error.Corrupt);
     }
 }
+
+/// Two connections in one log, of which one starts the log again while the
+/// other knows its frames.
+fn expectSharedLog(is_encrypted: bool) !void {
+    const gpa = testing.allocator;
+    var prng: std.Random.DefaultPrng = .init(testing.random_seed);
+    var disk: Disk = .{ .gpa = gpa, .random = prng.random() };
+    defer disk.deinit();
+    try disk_vfs.register(&disk);
+    {
+        const writer = try openOnDisk(is_encrypted);
+        try writer.exec(
+            \\PRAGMA journal_mode = WAL;
+            \\CREATE TABLE a (n INTEGER);
+            \\INSERT INTO a VALUES (0);
+            \\CREATE TABLE b (n INTEGER);
+            \\INSERT INTO b VALUES (0);
+        , null);
+        const reader = try openOnDisk(is_encrypted);
+        try writer.exec("PRAGMA wal_checkpoint(TRUNCATE); UPDATE a SET n = 1", null);
+        try testing.expectEqual(1, try readInt(reader, "SELECT n FROM a"));
+        try writer.exec("PRAGMA wal_checkpoint(RESTART); UPDATE a SET n = 2", null);
+        try testing.expectEqual(2, try readInt(reader, "SELECT n FROM a"));
+        try reader.exec("UPDATE a SET n = n + 10", null);
+        try testing.expectEqual(12, try readInt(writer, "SELECT n FROM a"));
+
+        // The same frame now holds a page of the other table, and the
+        // connection that closes last copies it into the database.
+        try writer.exec("PRAGMA wal_checkpoint(TRUNCATE); UPDATE a SET n = 3", null);
+        try testing.expectEqual(3, try readInt(reader, "SELECT n FROM a"));
+        try writer.exec("PRAGMA wal_checkpoint(RESTART); UPDATE b SET n = 4", null);
+        writer.close();
+        reader.close();
+    }
+    const db = try openOnDisk(is_encrypted);
+    defer db.close();
+    try testing.expectEqual(3, try readInt(db, "SELECT n FROM a"));
+    try testing.expectEqual(4, try readInt(db, "SELECT n FROM b"));
+    try expectWhole(db);
+}
+
+test "a plain database shares its log between connections" {
+    try expectSharedLog(false);
+}
+
+test "an encrypted database shares its log between connections" {
+    try expectSharedLog(true);
+}
