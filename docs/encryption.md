@@ -36,8 +36,9 @@ These limits remain:
 - **The key is as secret as the data.** A key in a file beside the database
   protects nothing from someone who takes both.
 - **Old copies are valid.** Someone who can write to the disk can put back
-  an older copy of the whole file, or an older copy of one page. The newer
-  data is lost then, and nothing reports it when a whole file was put back.
+  an older copy of the database, of its log or journal, or of one page of the
+  database. The newer data is lost then, and nothing reports it when a whole
+  file was put back.
 - **The end of a log can be cut off.** After a crash SQLite reads the log up
   to the first frame that is not whole. A changed byte there ends the log,
   as it does in SQLite, so the transactions after it are lost.
@@ -112,10 +113,10 @@ HKDF-SHA256 derives every key from the caller's key:
 | Key | Info string |
 |---|---|
 | pages, log frames and journal records, and the 4 bytes that check a key | `zig-sqlite3 page` and the 8 bytes of salt in the database |
-| journal headers | `zig-sqlite3 journal header` |
+| journal headers | `zig-sqlite3 journal header` and the same salt |
 
-A new database draws a new salt, so two databases with one key share no page
-key.
+A new database draws a new salt, so two databases with one key share neither
+of the two keys.
 
 ### What a tag covers
 
@@ -195,11 +196,27 @@ other reads such a frame is damage.
 
 ## The rollback journal
 
-A header takes the first 77 bytes of a sector of 512 bytes. It has SQLite's
-28 bytes with the magic number `00 5a 53 31 6a 72 6e 6c`, one byte that
-tells whether the records were synced before they were counted, a nonce and a
-tag. The leading zero tells a SQLite without this VFS that there is nothing
-to roll back, so it leaves the file alone.
+A header takes the first 85 bytes of a sector of 512 bytes:
+
+| Bytes | Content |
+|---|---|
+| 0–27 | SQLite's fields, with the magic number `00 5a 53 31 6a 72 6e 6c` |
+| 28 | whether the records were synced before they were counted |
+| 29–36 | the salt of the database |
+| 37–84 | the nonce and the tag |
+
+The leading zero tells a SQLite without this VFS that there is nothing to
+roll back, so it leaves the file alone.
+
+The salt says which database the journal belongs to. Without it, a journal
+of another database with the same key would roll this one back to the other's
+size. A new database has a journal before it has a page, so the first header
+draws the salt, and page 1 takes it from there. While the database has no
+page, the header's own salt gives the key.
+
+SQLite reads the fields of a header one by one, and the magic number of the
+last header of its own transaction not at all. The VFS checks the tag at each
+of these reads.
 
 A record has the page number in the clear and then the page and SQLite's
 checksum, encrypted, with a nonce and a tag in the 48 reserved bytes. It has

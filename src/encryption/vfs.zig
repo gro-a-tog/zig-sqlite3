@@ -461,11 +461,12 @@ pub const Header = extern struct {
     magic: [4]u8 = expected_magic,
     /// Sets the keys of this file apart from those of another file with the
     /// same key.
-    salt: [8]u8,
+    salt: [salt_length]u8,
     /// Tells a wrong key from a damaged page.
     key_check: [4]u8,
 
     pub const expected_magic: [4]u8 = "\xb5ZS1".*;
+    const salt_length = 8;
 };
 
 /// How much of page 1 stays in the clear: the header, then the sizes and
@@ -521,12 +522,10 @@ const Main = struct {
     random: std.Random.DefaultCsprng,
     /// What HKDF extracts from the caller's key.
     root_key: [HkdfSha256.prk_length]u8,
-    /// Seals the headers of the journal, which is there before the salt is.
-    journal_key: [Cipher.key_length]u8,
-    /// Null until the file has a page.
+    /// Null until the file has a page or this connection wrote a journal.
     header: ?Header,
-    /// Belongs to `header`.
-    page_key: [Cipher.key_length]u8,
+    /// Belong to `header`.
+    keys: Keys,
     page_size: usize,
     /// The write-ahead log and the rollback journal, while they are open.
     log: ?*Log,
@@ -542,15 +541,13 @@ const Main = struct {
             .cipher = .detect(),
             .random = .init(request.seed),
             .root_key = HkdfSha256.extract("", request.key),
-            .journal_key = undefined,
             .header = null,
-            .page_key = undefined,
+            .keys = undefined,
             .page_size = 4096,
             .log = null,
             .journal = null,
             .buffer = .empty,
         };
-        HkdfSha256.expand(&main.journal_key, "zig-sqlite3 journal header", main.root_key);
 
         var clear: [clear_len]u8 = undefined;
         const code = base.read(&clear, 0);
@@ -583,7 +580,17 @@ const Main = struct {
         const keys: Keys = .init(&main.root_key, &header.salt);
         if (!std.crypto.timing_safe.eql([4]u8, keys.check, header.key_check)) return error.WrongKey;
         main.header = header;
-        main.page_key = keys.page;
+        main.keys = keys;
+    }
+
+    /// Draws the header of a new database.
+    fn createHeader(main: *Main) void {
+        if (main.header != null) return;
+        var header: Header = .{ .salt = undefined, .key_check = undefined };
+        main.random.fill(&header.salt);
+        main.keys = .init(&main.root_key, &header.salt);
+        header.key_check = main.keys.check;
+        main.header = header;
     }
 
     /// Reads the header and the size of the pages again, for a log or
@@ -592,9 +599,11 @@ const Main = struct {
     fn refresh(main: *Main) c_int {
         var clear: [clear_len]u8 = undefined;
         const code = main.base.read(&clear, 0);
-        if (code == c.SQLITE_IOERR_SHORT_READ) return c.SQLITE_OK;
-        if (code != c.SQLITE_OK) return code;
-        if (mem.allEqual(u8, clear[0..16], 0)) return c.SQLITE_OK;
+        if (code != c.SQLITE_OK and code != c.SQLITE_IOERR_SHORT_READ) return code;
+        if (mem.allEqual(u8, clear[0..16], 0)) {
+            main.header = null;
+            return c.SQLITE_OK;
+        }
         main.adopt(clear[0..16]) catch return reportDamage("page %llu of the database is damaged", 1);
         if (pageSizeOf(&clear)) |size| main.page_size = size;
         return c.SQLITE_OK;
@@ -604,12 +613,19 @@ const Main = struct {
     const Keys = struct {
         page: [Cipher.key_length]u8,
         check: [4]u8,
+        /// Seals the headers of the journal.
+        journal: [Cipher.key_length]u8,
 
-        fn init(root_key: *const [HkdfSha256.prk_length]u8, salt: *const [8]u8) Keys {
-            const context = "zig-sqlite3 page";
+        fn init(root_key: *const [HkdfSha256.prk_length]u8, salt: *const [Header.salt_length]u8) Keys {
             var bytes: [Cipher.key_length + 4]u8 = undefined;
-            HkdfSha256.expand(&bytes, context ++ salt.*, root_key.*);
-            return .{ .page = bytes[0..Cipher.key_length].*, .check = bytes[Cipher.key_length..].* };
+            HkdfSha256.expand(&bytes, "zig-sqlite3 page" ++ salt.*, root_key.*);
+            var keys: Keys = .{
+                .page = bytes[0..Cipher.key_length].*,
+                .check = bytes[Cipher.key_length..].*,
+                .journal = undefined,
+            };
+            HkdfSha256.expand(&keys.journal, "zig-sqlite3 journal header" ++ salt.*, root_key.*);
+            return keys;
         }
     };
 
@@ -753,14 +769,7 @@ const Main = struct {
         const number = offset / page.len + 1;
         if (number == 1 and !isStorable(page)) return rejectWrite("the database", page.len, offset);
 
-        if (main.header == null) {
-            var header: Header = .{ .salt = undefined, .key_check = undefined };
-            main.random.fill(&header.salt);
-            const keys: Keys = .init(&main.root_key, &header.salt);
-            header.key_check = keys.check;
-            main.header = header;
-            main.page_key = keys.page;
-        }
+        main.createHeader();
         main.page_size = page.len;
 
         const sealed = main.buffer.get(page.len) catch return c.SQLITE_NOMEM;
@@ -774,7 +783,7 @@ const Main = struct {
             page[clear.len .. page.len - reserved_bytes],
             &associate(.page, number, clear),
             main.random.random(),
-            &main.page_key,
+            &main.keys.page,
         );
         return main.base.write(sealed, offset);
     }
@@ -787,7 +796,7 @@ const Main = struct {
             page[clear.len..message_end],
             page[clear.len..],
             &associate(.page, number, clear),
-            &main.page_key,
+            &main.keys.page,
         ) catch return false;
         if (number == 1) page[0..16].* = plain_magic;
         @memset(page[message_end..], 0);
@@ -981,7 +990,7 @@ const Log = struct {
             frame[sealed_start .. frame.len - reserved_bytes],
             &associate(.frame, offset, frame[0..sealed_start]),
             main.random.random(),
-            &main.page_key,
+            &main.keys.page,
         );
         return log.base.write(frame, offset);
     }
@@ -1036,7 +1045,7 @@ const Log = struct {
             frame[sealed_start..message_end],
             frame[sealed_start..],
             &associate(.frame, offset, frame[0..sealed_start]),
-            &main.page_key,
+            &main.keys.page,
         ) catch return false;
         @memset(frame[message_end..], 0);
         return true;
@@ -1136,6 +1145,11 @@ const Journal = struct {
     /// Where the records of this connection's transaction end, or zero when
     /// it has none.
     end: u64,
+    /// The last header of this connection's transaction. SQLite reads its
+    /// fields without a look at the magic number.
+    written_header: ?u64,
+    /// The last header whose magic number SQLite read.
+    read_header: ?u64,
     buffer: Buffer,
     /// What `buffer` holds.
     held: Held,
@@ -1155,9 +1169,14 @@ const Journal = struct {
     /// The fields of a header: the magic number, the count of the records,
     /// the seed of the checksums, and three sizes.
     const fields_len = 28;
-    /// The fields, one byte that is 1 when the records were synced before
-    /// they were counted, and the nonce and the tag.
-    const sealed_len = fields_len + 1 + Cipher.overhead;
+    /// The fields, and one byte that is 1 when the records were synced
+    /// before they were counted.
+    const clear_header_len = fields_len + 1;
+    /// Where the salt of the database is. It gives the key of the tag, so a
+    /// header of another database does not open.
+    const salt_end = clear_header_len + Header.salt_length;
+    /// The nonce and the tag follow the salt.
+    const sealed_len = salt_end + Cipher.overhead;
 
     const plain_magic_number: [8]u8 = "\xd9\xd5\x05\xf9\x20\xa1\x63\xd7".*;
     /// Begins with a zero, which tells SQLite that there is nothing to roll
@@ -1171,12 +1190,13 @@ const Journal = struct {
             .is_synced = false,
             .has_unsynced_records = false,
             .end = 0,
+            .written_header = null,
+            .read_header = null,
             .buffer = .empty,
             .held = .nothing,
         };
-        const code = journal.main.refresh();
-        if (code == c.SQLITE_OK) journal.main.journal = journal;
-        return code;
+        journal.main.journal = journal;
+        return c.SQLITE_OK;
     }
 
     fn deinit(journal: *Journal) void {
@@ -1185,15 +1205,28 @@ const Journal = struct {
     }
 
     fn read(journal: *Journal, buffer: []u8, offset: u64) c_int {
-        const is_aligned = offset % header_len == 0;
-        // SQLite looks at the first byte to see whether to roll back.
+        const start = offset % header_len;
+        // SQLite looks at the first byte to see whether a transaction that is
+        // not its own has to be rolled back.
         if (offset == 0 and buffer.len == 1) {
+            journal.forgetTransaction();
+            const refresh_code = journal.main.refresh();
+            if (refresh_code != c.SQLITE_OK) return refresh_code;
             var magic: [8]u8 = undefined;
             const code = journal.readMagic(&magic, 0);
             buffer[0] = magic[0];
             return code;
         }
-        if (is_aligned and buffer.len == 8) return journal.readMagic(buffer[0..8], offset);
+        if (start == 0 and buffer.len == 8) return journal.readMagic(buffer[0..8], offset);
+        if (buffer.len == 4 and start >= 8 and start < fields_len) {
+            const header_offset = offset - start;
+            if (journal.written_header == header_offset or journal.read_header == header_offset) {
+                var header: [sealed_len]u8 = undefined;
+                const code = journal.readHeader(&header, header_offset);
+                buffer[0..4].* = header[@intCast(start)..][0..4].*;
+                return code;
+            }
+        }
         if (offset % 8 == 4 and isPageSize(buffer.len)) return journal.readRecord(buffer, offset - 4);
         if (buffer.len == 4) switch (journal.held) {
             .record => |record| if (offset == record.offset + 4 + record.page_size) {
@@ -1202,9 +1235,15 @@ const Journal = struct {
             },
             else => {},
         };
-        // The number of a page, a field of a header, or the end of the file,
-        // where the name of a super-journal would be.
+        // The number of a page, or the end of the file, where the name of a
+        // super-journal would be.
         return journal.base.read(buffer, offset);
+    }
+
+    fn forgetTransaction(journal: *Journal) void {
+        journal.end = 0;
+        journal.written_header = null;
+        journal.read_header = null;
     }
 
     /// Where the checksum is in a sealed record. It follows the bytes of the
@@ -1225,7 +1264,7 @@ const Journal = struct {
                 record[4..message_end],
                 record[4..],
                 &associate(.record, offset, record[0..4]),
-                &main.page_key,
+                &main.keys.page,
             )) |_| true else |_| false;
         if (!is_open) {
             // SQLite reads on to the end of the file, past the records of its
@@ -1248,6 +1287,12 @@ const Journal = struct {
         if (code != c.SQLITE_OK) return code;
         if (mem.eql(u8, magic, &plain_magic_number)) return refuse("the rollback journal is not encrypted");
         const is_sealed = mem.eql(u8, magic, &sealed_magic_number);
+        if (journal.written_header) |last| if (offset > last) {
+            // Left by an earlier transaction in a file that SQLite keeps, and
+            // perhaps by an earlier database. SQLite clears it.
+            if (is_sealed) magic.* = plain_magic_number;
+            return c.SQLITE_OK;
+        };
 
         var header: [sealed_len]u8 = undefined;
         const header_code = journal.base.read(&header, offset);
@@ -1259,6 +1304,7 @@ const Journal = struct {
         if (is_sealed != is_authentic) return reportDamage("the rollback journal is damaged at %llu", offset);
         if (is_sealed) {
             journal.is_synced = header[fields_len] == 1;
+            journal.read_header = offset;
             magic.* = plain_magic_number;
         }
         return c.SQLITE_OK;
@@ -1268,16 +1314,26 @@ const Journal = struct {
     fn readHeader(journal: *Journal, header: *[sealed_len]u8, offset: u64) c_int {
         const code = journal.base.read(header, offset);
         if (code != c.SQLITE_OK) return code;
-        return if (journal.isAuthentic(header, offset)) c.SQLITE_OK else c.SQLITE_IOERR_DATA;
+        if (!journal.isAuthentic(header, offset)) return reportDamage("the rollback journal is damaged at %llu", offset);
+        return c.SQLITE_OK;
     }
 
+    /// Whether the header was written for this database, or for any with the
+    /// same key while the database has no page.
     fn isAuthentic(journal: *Journal, header: *const [sealed_len]u8, offset: u64) bool {
-        const clear = header[0 .. fields_len + 1];
-        journal.main.cipher.unseal(
+        const main = journal.main;
+        const salt = header[clear_header_len..salt_end];
+        var keys: Main.Keys = undefined;
+        defer std.crypto.secureZero(u8, mem.asBytes(&keys));
+        if (main.header) |*own| {
+            if (!mem.eql(u8, salt, &own.salt)) return false;
+            keys = main.keys;
+        } else keys = .init(&main.root_key, salt);
+        main.cipher.unseal(
             &.{},
-            header[clear.len..],
-            &associate(.journal_header, offset, clear),
-            &journal.main.journal_key,
+            header[salt_end..],
+            &associate(.journal_header, offset, header[0..clear_header_len]),
+            &keys.journal,
         ) catch return false;
         return true;
     }
@@ -1326,7 +1382,7 @@ const Journal = struct {
             // clears the first byte of an old header.
             1, fields_len => {
                 if (!mem.allEqual(u8, bytes, 0)) return rejectWrite("the rollback journal", bytes.len, offset);
-                if (offset == 0) journal.end = 0;
+                if (offset == 0) journal.forgetTransaction();
                 return journal.base.write(&@as([fields_len]u8, @splat(0)), offset);
             },
             else => {},
@@ -1367,7 +1423,7 @@ const Journal = struct {
             record[4 .. record.len - Cipher.overhead],
             &associate(.record, offset, record[0..4]),
             main.random.random(),
-            &main.page_key,
+            &main.keys.page,
         );
         journal.has_unsynced_records = true;
         const code = journal.base.write(record, offset);
@@ -1376,24 +1432,30 @@ const Journal = struct {
     }
 
     fn writeHeader(journal: *Journal, fields: *const [fields_len]u8, is_synced: bool, offset: u64) c_int {
+        const main = journal.main;
+        // A new database has a journal before it has a page.
+        main.createHeader();
         var header: [header_len]u8 = @splat(0);
-        const clear = header[0 .. fields_len + 1];
+        const clear = header[0..clear_header_len];
         clear[0..fields_len].* = fields.*;
         clear[fields_len] = @intFromBool(is_synced);
         if (mem.eql(u8, fields[0..8], &plain_magic_number)) clear[0..8].* = sealed_magic_number;
-        journal.main.cipher.seal(
-            header[clear.len..sealed_len],
+        header[clear_header_len..salt_end].* = main.header.?.salt;
+        main.cipher.seal(
+            header[salt_end..sealed_len],
             &.{},
             &associate(.journal_header, offset, clear),
-            journal.main.random.random(),
-            &journal.main.journal_key,
+            main.random.random(),
+            &main.keys.journal,
         );
+        journal.written_header = offset;
         return journal.base.write(&header, offset);
     }
 
     fn truncate(journal: *Journal, size: u64) c_int {
         journal.held = .nothing;
         journal.end = @min(journal.end, size);
+        if (size == 0) journal.forgetTransaction();
         return journal.base.truncate(size);
     }
 };

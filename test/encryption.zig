@@ -24,6 +24,8 @@ const Disk = struct {
     full: Span = .{},
     /// Which read, counted from here, ends early.
     short_read_at: ?u64 = null,
+    /// Whether a file cannot be deleted while it is open, as on Windows.
+    keeps_open_files: bool = false,
     /// Text that no write may hold.
     forbidden: ?[]const u8 = null,
     has_leaked: bool = false,
@@ -454,7 +456,8 @@ const disk_vfs = struct {
     }
 
     fn characteristics(_: [*c]c.sqlite3_file) callconv(.c) c_int {
-        return c.SQLITE_IOCAP_POWERSAFE_OVERWRITE | c.SQLITE_IOCAP_SUBPAGE_READ;
+        const kept: c_int = if (current_disk.keeps_open_files) c.SQLITE_IOCAP_UNDELETABLE_WHEN_OPEN else 0;
+        return kept | c.SQLITE_IOCAP_POWERSAFE_OVERWRITE | c.SQLITE_IOCAP_SUBPAGE_READ;
     }
 
     fn shmMap(file: [*c]c.sqlite3_file, region: c_int, size: c_int, extend: c_int, out: [*c]?*volatile anyopaque) callconv(.c) c_int {
@@ -710,7 +713,7 @@ fn runTrial(trial: Trial) !void {
     const gpa = testing.allocator;
     var prng: std.Random.DefaultPrng = .init(trial.seed);
     const random = prng.random();
-    var disk: Disk = .{ .gpa = gpa, .random = random };
+    var disk: Disk = .{ .gpa = gpa, .random = random, .keeps_open_files = trial.seed % 2 == 0 };
     defer disk.deinit();
     try disk_vfs.register(&disk);
     if (trial.is_encrypted) disk.forbidden = forbidden_text;
@@ -1133,6 +1136,80 @@ test "damage: a rollback that meets a changed byte leaves no wrong data" {
     try testing.expect(failures > 0);
 }
 
+test "damage: a rollback checks each byte of a journal's headers" {
+    const gpa = testing.allocator;
+    var prng: std.Random.DefaultPrng = .init(testing.random_seed);
+    var disk: Disk = .{ .gpa = gpa, .random = prng.random() };
+    defer disk.deinit();
+    try disk_vfs.register(&disk);
+
+    const db = try openOnDisk(true);
+    defer db.close();
+    try db.exec("PRAGMA journal_mode = PERSIST", null);
+    try db.exec(small_database, null);
+    const expected = try readAll(db);
+    // SQLite writes one header without syncs, and else one after each sync.
+    for ([_][:0]const u8{ "PRAGMA synchronous = OFF", "PRAGMA synchronous = FULL" }) |pragma| {
+        try db.exec(pragma, null);
+        var failures: usize = 0;
+        for (0..2) |sector| for (0..85) |i| {
+            try db.exec("BEGIN; UPDATE item SET body = hex(randomblob(900))", null);
+            try testing.expectEqual(c.SQLITE_OK, c.sqlite3_db_cacheflush(db.handle));
+            const journal = disk.files.get("test.db-journal").?.current.items;
+            const headers = [_]usize{ 0, mem.findLast(u8, journal, "\x00ZS1jrnl").? };
+            journal[headers[sector] + i] ^= 0x04;
+            try db.exec("ROLLBACK", null);
+            if (readAll(db)) |found| {
+                try testing.expectEqual(expected, found);
+            } else |err| {
+                try testing.expectEqual(error.InputOutput, err);
+                failures += 1;
+                // The right byte brings everything back.
+                journal[headers[sector] + i] ^= 0x04;
+            }
+            try testing.expectEqual(expected, try readAll(db));
+        };
+        try testing.expectEqual(2 * 85, failures);
+    }
+}
+
+test "damage: the journal of another database is found" {
+    const gpa = testing.allocator;
+    var prng: std.Random.DefaultPrng = .init(testing.random_seed);
+    var disk: Disk = .{ .gpa = gpa, .random = prng.random() };
+    defer disk.deinit();
+    try disk_vfs.register(&disk);
+
+    // A transaction that makes a database leaves no record in its journal,
+    // so the header alone says that the file was empty before.
+    const journal = journal: {
+        const db = try openOnDisk(true);
+        defer db.close();
+        try db.exec("PRAGMA cache_size = 2; BEGIN; CREATE TABLE other (body BLOB); INSERT INTO other VALUES (zeroblob(90000))", null);
+        const journal = try gpa.dupe(u8, disk.files.get("test.db-journal").?.current.items);
+        errdefer gpa.free(journal);
+        try db.exec("ROLLBACK", null);
+        break :journal journal;
+    };
+    defer gpa.free(journal);
+    const expected = expected: {
+        const db = try openOnDisk(true);
+        defer db.close();
+        try db.exec(small_database, null);
+        break :expected try readAll(db);
+    };
+    try disk.putFile("test.db-journal", journal);
+    {
+        const db = try openOnDisk(true);
+        defer db.close();
+        try testing.expectError(error.InputOutput, readAll(db));
+    }
+    _ = disk_vfs.delete(null, "test.db-journal", 0);
+    const db = try openOnDisk(true);
+    defer db.close();
+    try testing.expectEqual(expected, try readAll(db));
+}
+
 test "damage: a read that ends early is an error" {
     const gpa = testing.allocator;
     var prng: std.Random.DefaultPrng = .init(testing.random_seed);
@@ -1294,6 +1371,71 @@ test "damage: a file that is cut short is found" {
         // SQLite itself may see that pages are missing.
         try testing.expect(if (readAll(db)) |_| false else |err| err == error.InputOutput or err == error.Corrupt);
     }
+}
+
+test "an encrypted database outlives an attempt to create it" {
+    const gpa = testing.allocator;
+    var prng: std.Random.DefaultPrng = .init(testing.random_seed);
+    const begin = "PRAGMA cache_size = 2; BEGIN; CREATE TABLE a (body BLOB); INSERT INTO a VALUES (zeroblob(90000))";
+    for ([_][:0]const u8{ "DELETE", "TRUNCATE", "PERSIST" }) |mode| for ([_]bool{ false, true }) |keeps_open_files| {
+        var finished = false;
+        var at: u64 = 0;
+        while (!finished) : (at += 1) {
+            var disk: Disk = .{ .gpa = gpa, .random = prng.random(), .keeps_open_files = keeps_open_files };
+            defer disk.deinit();
+            try disk_vfs.register(&disk);
+            var connections: [2]sqlite.Database = undefined;
+            for (&connections) |*db| {
+                db.* = try openOnDisk(true);
+                var pragma: [64]u8 = undefined;
+                try db.exec(try mem.printSentinel(&pragma, "PRAGMA journal_mode = {s}", .{mode}, 0), null);
+            }
+            defer for (connections) |db| db.close();
+
+            // The disk is full from one operation on. The first connection
+            // draws a salt that never gets into the database, and a header
+            // of a journal that SQLite keeps may have it still.
+            disk.full = .{ .from = disk.operations + at };
+            finished = if (attempt(connections[0], begin)) |_| true else |_| false;
+            disk.full = .{};
+            if (finished) break;
+            connections[0].exec("ROLLBACK", null) catch {};
+            // The last step of a commit may fail when the database is there.
+            if (try readInt(connections[0], "SELECT count(*) FROM sqlite_schema") != 0) continue;
+
+            // A crash of the second leaves a journal with another salt.
+            if (at % 2 == 0) {
+                try connections[1].exec(begin, null);
+                const main = try gpa.dupe(u8, disk.files.get("test.db").?.current.items);
+                defer gpa.free(main);
+                const journal = try gpa.dupe(u8, disk.files.get("test.db-journal").?.current.items);
+                defer gpa.free(journal);
+                try connections[1].exec("ROLLBACK", null);
+                try disk.putFile("test.db", main);
+                try disk.putFile("test.db-journal", journal);
+                try testing.expectEqual(0, try readInt(connections[0], "SELECT count(*) FROM sqlite_schema"));
+            }
+
+            // The other connection may keep its cache, since the count of the
+            // changes is the same as in the first attempt. SQLite does the
+            // same with a plain database.
+            const writer = connections[(at / 2) % 2];
+            try attempt(writer, begin);
+            const reader = try openOnDisk(true);
+            defer reader.close();
+            for ([_]sqlite.Database{ writer, reader }) |db| {
+                try expectWhole(db);
+                try testing.expectEqual(90000, try readInt(db, "SELECT length(body) FROM a"));
+            }
+            try testing.expectEqual(0, disk.complaints);
+        }
+        try testing.expect(at > 10);
+    };
+}
+
+fn attempt(db: sqlite.Database, begin: [:0]const u8) !void {
+    try db.exec(begin, null);
+    try db.exec("COMMIT", null);
 }
 
 /// Two connections in one log, of which one starts the log again while the
