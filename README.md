@@ -205,9 +205,9 @@ password is no key, because it can be guessed: derive a key from it with
 - A wrong key is `error.WrongKey`, and a plain database is
   `error.NotEncrypted`.
 - A changed byte in a file is `error.InputOutput` with the code
-  `io_error_data` when SQLite reads the place. One case is left: a crash, and
-  then a changed byte in the log or the journal. SQLite takes that byte for
-  the place where the crash stopped it, in a plain database too.
+  `io_error_data` when SQLite reads the place. After a crash it may instead
+  end the log or the rollback there, as at the place where the crash stopped
+  the writing. The document below lists this and the few other exceptions.
 - `encryptFile` encrypts a plain database in place. A crash at any moment
   leaves a whole database, plain or encrypted. A damaged database is
   `error.Corrupt` and stays plain. Close every other connection first.

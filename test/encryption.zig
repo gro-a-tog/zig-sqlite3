@@ -1534,6 +1534,73 @@ test "damage: a file that is cut short is found" {
     }
 }
 
+test "damage: a page that the end of the file cut off is found" {
+    const gpa = testing.allocator;
+    var prng: std.Random.DefaultPrng = .init(testing.random_seed);
+    var disk: Disk = .{ .gpa = gpa, .random = prng.random() };
+    defer disk.deinit();
+    try disk_vfs.register(&disk);
+    const db = try openOnDisk(true);
+    defer db.close();
+    // The log knows the number of the pages, so SQLite does not see that the
+    // file is too short. The last pages of the file are one long value.
+    try db.exec(
+        \\PRAGMA page_size = 1024;
+        \\PRAGMA journal_mode = WAL;
+        \\PRAGMA wal_autocheckpoint = 0;
+        \\CREATE TABLE note (body BLOB);
+        \\CREATE TABLE item (body BLOB);
+        \\INSERT INTO item VALUES (randomblob(9000));
+        \\PRAGMA wal_checkpoint(TRUNCATE);
+        \\INSERT INTO note VALUES (1);
+    , null);
+    const size = disk.files.get("test.db").?.current.items.len;
+    const log = disk.files.get("test.db-wal").?.current.items;
+    for (1..8) |cut| for ([_][:0]const u8{ "BEGIN", "BEGIN; INSERT INTO note VALUES (2)" }) |begin| {
+        var short: Disk = .{ .gpa = gpa, .random = disk.random };
+        defer short.deinit();
+        try disk_vfs.register(&short);
+        defer disk_vfs.register(&disk) catch unreachable;
+        try short.putFile("test.db", disk.files.get("test.db").?.current.items[0 .. size - cut * 1024]);
+        try short.putFile("test.db-wal", log);
+        const other = try openOnDisk(true);
+        defer other.close();
+        try other.exec(begin, null);
+        try testing.expectError(error.InputOutput, readInt(other, "SELECT sum(length(hex(body))) FROM item"));
+    };
+}
+
+test "an encrypted database reads a page that it never wrote" {
+    const gpa = testing.allocator;
+    var prng: std.Random.DefaultPrng = .init(testing.random_seed);
+    const random = prng.random();
+    for ([_][:0]const u8{ "DELETE", "PERSIST", "WAL" }) |mode| for ([_]bool{ true, false }) |is_new| {
+        for (0..if (is_debug) 5 else 40) |_| {
+            var disk: Disk = .{ .gpa = gpa, .random = random };
+            defer disk.deinit();
+            try disk_vfs.register(&disk);
+            const db = try openOnDisk(true);
+            defer db.close();
+            var sql: [160]u8 = undefined;
+            try db.exec(try mem.printSentinel(&sql, "PRAGMA page_size = 1024; PRAGMA journal_mode = {s}", .{mode}, 0), null);
+            const create = "CREATE TABLE item (id INTEGER PRIMARY KEY, body BLOB)";
+            if (!is_new) try db.exec(create ++ "; INSERT INTO item VALUES (0, zeroblob(9000))", null);
+            try db.exec(try mem.printSentinel(&sql, "PRAGMA cache_size = {d}; BEGIN", .{random.intRangeAtMost(u8, 2, 14)}, 0), null);
+            if (is_new) try db.exec(create ++ "; INSERT INTO item VALUES (0, zeroblob(9000))", null);
+            // SQLite frees a page before it wrote it, drops it from its small
+            // cache, and reads it when it takes it again.
+            for (1..60) |id| {
+                try db.exec(try mem.printSentinel(&sql, "INSERT INTO item VALUES ({d}, zeroblob({d}))", .{ id, random.uintLessThan(u32, 9000) }, 0), null);
+                if (random.boolean()) try db.exec(try mem.printSentinel(&sql, "DELETE FROM item WHERE id = {d}", .{random.intRangeAtMost(usize, 1, id)}, 0), null);
+                try testing.expectEqual(18000, try readInt(db, "SELECT length(hex(body)) FROM item WHERE id = 0"));
+            }
+            try db.exec("COMMIT", null);
+            try expectWhole(db);
+            try testing.expectEqual(0, disk.complaints);
+        }
+    };
+}
+
 test "an encrypted database outlives an attempt to create it" {
     const gpa = testing.allocator;
     var prng: std.Random.DefaultPrng = .init(testing.random_seed);

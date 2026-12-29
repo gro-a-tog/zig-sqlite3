@@ -688,7 +688,7 @@ const Main = struct {
         for (0..max_attempts) |attempt| {
             if (attempt > 1) _ = c.sqlite3_sleep(1);
             const code = main.base.read(page, offset);
-            if (code == c.SQLITE_IOERR_SHORT_READ) return main.explainShortRead(offset);
+            if (code == c.SQLITE_IOERR_SHORT_READ) return main.explainShortRead(page, number);
             if (code != c.SQLITE_OK) return code;
             if (main.unsealPage(page, number)) return c.SQLITE_OK;
             if (main.isUnused(page, number)) {
@@ -703,6 +703,8 @@ const Main = struct {
     /// crash may leave anything in such a page, and SQLite may still read it.
     /// Uses `page` to read other pages.
     fn isUnused(main: *Main, page: []u8, number: u64) bool {
+        // A new database has no page 1 that tells how many pages there are.
+        if (main.journal) |journal| if (journal.loadPageCount()) |count| if (number > count) return true;
         if (!main.loadCommitted(page, 1)) return false;
         // https://sqlite.org/fileformat.html#the_freelist
         const page_count = mem.readInt(u32, page[28..32], .big);
@@ -737,7 +739,8 @@ const Main = struct {
             const page = main.buffer.get(main.page_size) catch return c.SQLITE_NOMEM;
             const code = main.base.read(page, 0);
             if (code == c.SQLITE_IOERR_SHORT_READ) {
-                if (mem.allEqual(u8, page[0..16], 0)) return main.explainShortRead(0);
+                // An empty file is a new database.
+                if (mem.allEqual(u8, page[0..16], 0)) return main.explainShortRead(page, 1);
             } else if (code != c.SQLITE_OK) return code;
 
             main.adopt(page[0..16]) catch return reportDamage("page %llu of the database is damaged", 1);
@@ -751,14 +754,18 @@ const Main = struct {
         return reportDamage("page %llu of the database is damaged", 1);
     }
 
-    /// A page past the end of the file is one that SQLite has not written
-    /// yet, and a part of a page is damage.
-    fn explainShortRead(main: *Main, offset: u64) c_int {
+    /// The code for page `number`, which the file does not hold whole. SQLite
+    /// takes one past the end of the file for zeros, which is right only for
+    /// a page that it never wrote. Uses `page` as `isUnused` does.
+    fn explainShortRead(main: *Main, page: []u8, number: u64) c_int {
         var size: u64 = 0;
         const code = main.base.getSize(&size);
         if (code != c.SQLITE_OK) return code;
-        if (size <= offset) return c.SQLITE_IOERR_SHORT_READ;
-        return reportDamage("the database ends within the page at %llu", offset);
+        if (size <= (number - 1) * page.len and (number == 1 or main.isUnused(page, number))) {
+            @memset(page, 0);
+            return c.SQLITE_IOERR_SHORT_READ;
+        }
+        return reportDamage("the database ends before the end of page %llu", number);
     }
 
     fn write(main: *Main, page: []const u8, offset: u64) c_int {
@@ -1350,6 +1357,15 @@ const Journal = struct {
             &keys.journal,
         ) catch return false;
         return true;
+    }
+
+    /// The number of pages before the transaction under way, or null when
+    /// this connection has none.
+    fn loadPageCount(journal: *Journal) ?u32 {
+        if (journal.written_header == null) return null;
+        var header: [sealed_len]u8 = undefined;
+        if (journal.readHeader(&header, 0) != c.SQLITE_OK) return null;
+        return mem.readInt(u32, header[16..20], .big);
     }
 
     /// Reads page `number` from its record in the transaction under way.

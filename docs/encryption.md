@@ -30,10 +30,10 @@ guess with it. SQLite deletes the file when the last connection closes.
 ## What it protects against, and what it does not
 
 Someone who gets the files, and not the key, cannot read them. If they
-change, move or swap bytes, SQLite reports `error.InputOutput` with the code
-`io_error_data` when it reads the place, and returns nothing from there.
-
-These limits remain:
+change, move or swap bytes, or cut a file short, SQLite reports
+`error.InputOutput` with the code `io_error_data` when it reads the place, and
+returns nothing from there. The limits of that, and of the encryption as a
+whole, are these:
 
 - **The key is as secret as the data.** A key in a file beside the database
   protects nothing from someone who takes both.
@@ -56,6 +56,12 @@ These limits remain:
     that were never committed stay. This is worse than in a plain database:
     SQLite's checksum of a record covers one byte in 200, so it mostly puts
     the page back with the wrong byte in it and goes on.
+- **An old transaction may read zeros from a page that was changed.** In WAL
+  mode a transaction can still read a page that a later one freed. When a byte
+  of that page was changed in the database, it reads as zeros, since a free
+  page may hold anything. A value that lies there comes back with zeros in it.
+- **A file that was emptied is a new database.** SQLite says the same of any
+  empty file.
 - **Sizes and times are visible.** The files show how many pages there are,
   which pages a transaction changed, the page size and the format version.
 - **Memory is not protected.** The pages in SQLite's cache and the keys are
@@ -207,6 +213,12 @@ crash can leave anything in one. It reads such a page all the same in a few
 cases, such as a backup. A page whose tag does not match is therefore looked
 up in that list, as it was before the transaction under way. A free page
 reads as zeros, and any other is damage.
+
+The same holds for a page past the end of the file. SQLite asks for one when
+a transaction added a page and freed it again before it was written, and takes
+zeros for an answer. The VFS gives them only when the page is free, or when
+the database had fewer pages before the transaction. So a file that was cut
+short is damage, though SQLite itself would read zeros from it.
 
 That state is in the log or in the rollback journal, which is why a journal
 in memory is refused.
