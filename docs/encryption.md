@@ -51,11 +51,18 @@ whole, are these:
     hold a part of a transaction.
   - A rollback reports a damaged record when it is known to have been whole.
     SQLite's default, `PRAGMA synchronous = FULL`, syncs the records before
-    it counts them, so that is every record it counted.
+    it counts them, so that is every record it counted. A long transaction
+    has more than one header, though, and a journal that was cut off before a
+    later one looks like a shorter journal. SQLite takes it for one, plain or
+    encrypted, and rows that were never committed stay.
   - With `NORMAL` and `OFF` the rollback ends at the damaged record, and rows
     that were never committed stay. This is worse than in a plain database:
     SQLite's checksum of a record covers one byte in 200, so it mostly puts
     the page back with the wrong byte in it and goes on.
+  - A power cut in the middle of writing a journal's header may leave a part
+    of its 85 bytes. An encrypted database then reports damage at every read,
+    where a plain one rolls back. Disks write a sector of 512 bytes whole, so
+    this takes a disk that does not.
 - **An old transaction may read zeros from a page that was changed.** In WAL
   mode a transaction can still read a page that a later one freed. When a byte
   of that page was changed in the database, it reads as zeros, since a free
