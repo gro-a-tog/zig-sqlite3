@@ -5,9 +5,9 @@ engine. The build compiles SQLite 3.54.1 into a static library and puts a
 typed Zig layer on top of it. Calling code holds no pointer to a C object
 and writes no pointer cast.
 
-zig-sqlite3 follows Zig master. This version is tested with 0.18.0-dev.2015
-([x86_64 Linux](https://ziglang.org/builds/zig-x86_64-linux-0.18.0-dev.2015+515fccac4.tar.xz)),
-the newest build on ziglang.org on 2026-12-24, and needs that build or a
+zig-sqlite3 follows Zig master. This version is tested with 0.18.0-dev.2034
+([x86_64 Linux](https://ziglang.org/builds/zig-x86_64-linux-0.18.0-dev.2034+ae71867f6.tar.xz)),
+the newest build on ziglang.org on 2026-12-28, and needs that build or a
 newer one. SQLite needs nothing but the C library.
 
 ## Install
