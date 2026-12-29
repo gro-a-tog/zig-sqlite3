@@ -86,14 +86,17 @@ These limits remain:
 1. It locks the database for itself and moves the write-ahead log into it.
    It fails with `error.Busy` when another connection has the database open
    in WAL mode, or is in a transaction.
-2. It creates `<name>-encrypting` with mode 0600 and copies the database
+2. It runs `PRAGMA integrity_check` and stops with `error.Corrupt` when the
+   database is damaged. One kind of damage passes: an index that lacks rows
+   which its table has.
+3. It creates `<name>-encrypting` with mode 0600 and copies the database
    into it with `VACUUM INTO`.
-3. It opens the copy with the key, runs `PRAGMA integrity_check`, and
-   compares the schema and the number of rows of each table. `VACUUM INTO`
-   copies a damaged index as it is, so a copy with a complaint gets
-   `REINDEX`. Complaints that are left have to be the same in the plain
-   database.
-4. It syncs the copy, deletes what is left of the old log and journal,
+4. It opens the copy with the key, checks it in the same way, and compares
+   the schema and the number of rows of each table. `VACUUM INTO` copies an
+   index as it is, so a copy with a complaint gets `REINDEX`. Complaints that
+   are left, as about a `UNIQUE` index over two equal rows, have to be the
+   same in the plain database.
+5. It syncs the copy, deletes what is left of the old log and journal,
    renames the copy over the database, and syncs the directory.
 
 The plain database is whole until the rename and the encrypted one is whole
@@ -106,8 +109,13 @@ goes on with the old file, which has no name any more. Its next write fails
 with `error.ReadOnly` in the journal modes `DELETE`, `TRUNCATE` and `PERSIST`.
 In the modes `MEMORY` and `OFF` SQLite confirms the write, and it is lost.
 
-A database with a damaged table does not convert: `encryptFile` fails with
-`error.Corrupt` and leaves it as it was.
+A damaged database does not convert: `encryptFile` fails with `error.Corrupt`
+and leaves it as it was. An index with an entry that its table lacks shows
+that the table lost a row, and a page that nothing leads to may hold rows. A
+copy would lose both without a trace, while the `.recover` command of SQLite's
+shell can still find them in the plain file. `encryptFile` also refuses a
+partial index with too few entries, since it cannot count them, and a
+database with 100 complaints, since SQLite lists no more.
 
 `encryptFile` was not tested on Windows. The rename there should fail while
 another program has the database open.

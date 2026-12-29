@@ -209,8 +209,8 @@ password is no key, because it can be guessed: derive a key from it with
   then a changed byte in the log or the journal. SQLite takes that byte for
   the place where the crash stopped it, in a plain database too.
 - `encryptFile` encrypts a plain database in place. A crash at any moment
-  leaves a whole database, plain or encrypted. Close every other connection
-  first.
+  leaves a whole database, plain or encrypted. A damaged database is
+  `error.Corrupt` and stays plain. Close every other connection first.
 - `isEncrypted` tells whether the file under a connection from
   `Database.open` is encrypted.
 

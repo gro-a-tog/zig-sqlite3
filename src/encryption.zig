@@ -115,6 +115,7 @@ pub fn encryptFile(
     var has_moved: c_int = 0;
     try result.check(c.sqlite3_file_control(source.handle, "main", c.SQLITE_FCNTL_HAS_MOVED, &has_moved));
     if (has_moved != 0) return result.failWith(diagnostics, .busy, "another connection replaced the file");
+    try checkSource(gpa, source, diagnostics);
 
     // The name without symbolic links, since a rename replaces a link.
     const path = source.getFilename("main") orelse
@@ -198,6 +199,75 @@ fn lockWithoutLog(source: Database, diagnostics: ?*Diagnostics) sqlite.Error!voi
     // With a journal on disk, the connection would delete the file of that
     // name when it closes, which may be another connection's by then.
     try source.exec("BEGIN EXCLUSIVE; COMMIT; PRAGMA journal_mode = MEMORY", diagnostics);
+}
+
+/// Fails with `error.Corrupt` unless `source` is whole, or all that is wrong
+/// with it is that an index lacks rows that its table has.
+fn checkSource(gpa: mem.Allocator, source: Database, diagnostics: ?*Diagnostics) sqlite.Error!void {
+    const damaged = "the database is damaged in more than its indexes";
+    // The number of rows that each index lacks.
+    var missing: std.array_hash_map.String(i64) = .empty;
+    defer {
+        for (missing.keys()) |name| gpa.free(name);
+        missing.deinit(gpa);
+    }
+
+    const complaints = try source.prepare("PRAGMA integrity_check", .{}, diagnostics);
+    defer complaints.finalize();
+    var count: usize = 0;
+    while (try complaints.step(diagnostics)) {
+        const complaint = try complaints.getColumnText(0) orelse "";
+        if (mem.eql(u8, complaint, "ok")) return;
+        count += 1;
+        // SQLite stops at 100, and the next one could be of any kind.
+        if (count == 100) return result.failWith(diagnostics, .corrupt, damaged);
+
+        const name, const lacks_row = if (mem.cutPrefix(u8, complaint, "wrong # of entries in index ")) |name|
+            .{ name, false }
+        else if (cutMissingRow(complaint)) |name|
+            .{ name, true }
+        else
+            return result.failWith(diagnostics, .corrupt, damaged);
+        const gop = try missing.getOrPut(gpa, name);
+        if (!gop.found_existing) {
+            errdefer missing.swapRemoveAt(gop.index);
+            gop.key_ptr.* = try gpa.dupe(u8, name);
+            gop.value_ptr.* = 0;
+        }
+        if (lacks_row) gop.value_ptr.* += 1;
+    }
+
+    // An index that has an entry of its own shows that the table lost a row.
+    // The sum makes SQLite read the index that the statement names.
+    const comparison = try source.prepare(
+        \\SELECT format(
+        \\    'SELECT ?1 + (SELECT total(1) FROM "%w" INDEXED BY "%w") = (SELECT count(*) FROM "%w" NOT INDEXED)',
+        \\    tbl_name, name, tbl_name
+        \\) FROM sqlite_schema WHERE type = 'index' AND name = ?1
+    , .{}, diagnostics);
+    defer comparison.finalize();
+    for (missing.keys(), missing.values()) |name, missing_count| {
+        try comparison.bindText(1, name);
+        if (!try comparison.step(diagnostics)) return result.failWith(diagnostics, .corrupt, damaged);
+        const is_subset = source.prepare(try comparison.getColumnText(0) orelse "", .{}, null) catch |err| switch (err) {
+            // No statement reads all of a partial index.
+            error.SqlLogic => return result.failWith(diagnostics, .corrupt, damaged),
+            else => |e| return e,
+        };
+        defer is_subset.finalize();
+        try is_subset.bindInt(1, missing_count);
+        _ = try is_subset.step(diagnostics);
+        if (is_subset.getColumnInt(0) == 0) return result.failWith(diagnostics, .corrupt, damaged);
+        comparison.reset();
+    }
+}
+
+/// The name of the index in SQLite's complaint that it lacks a row.
+fn cutMissingRow(complaint: []const u8) ?[]const u8 {
+    const rest = mem.cutPrefix(u8, complaint, "row ") orelse return null;
+    const row, const name = mem.cut(u8, rest, " missing from index ") orelse return null;
+    _ = std.fmt.parseInt(i64, row, 10) catch return null;
+    return name;
 }
 
 /// Copies `source` into the empty file `copy_path`, encrypted.
@@ -355,6 +425,16 @@ const TestFiles = struct {
         defer db.close();
         try db.exec(sql, null);
         return files.path();
+    }
+
+    /// Expects `encryptFile` to call `damaged` corrupt and to leave it alone.
+    fn expectRefused(files: *TestFiles, damaged: []const u8) !void {
+        try files.tmp.dir.writeFile(testing.io, .{ .sub_path = "test.db", .data = damaged });
+        try testing.expectError(error.Corrupt, encryptFile(testing.allocator, testing.io, files.path(), &test_key, null));
+        const after = try files.read("test.db");
+        defer testing.allocator.free(after);
+        try testing.expectEqualSlices(u8, damaged, after);
+        try testing.expectEqual(1, try files.count());
     }
 
     fn hasFile(files: *TestFiles, name: []const u8) !bool {
@@ -652,6 +732,103 @@ test "encryptFile takes a database whose index is damaged" {
     }
 }
 
+test "encryptFile refuses a database that lost rows" {
+    var files: TestFiles = .init();
+    defer files.cleanup();
+    // A write that did not reach the disk leaves one page as it was before.
+    for ([_]struct { create: [:0]const u8, first: [:0]const u8, second: [:0]const u8, page_type: u8 }{
+        // A leaf of the table, so an index knows rows that the table lacks.
+        .{
+            .create = "CREATE TABLE note (id INTEGER PRIMARY KEY, a TEXT, body TEXT); CREATE INDEX i ON note (a)",
+            .first =
+            \\WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400)
+            \\INSERT INTO note SELECT i, 'name ' || i, hex(zeroblob(100)) FROM n
+            ,
+            .second =
+            \\WITH RECURSIVE n(i) AS (SELECT 401 UNION ALL SELECT i + 1 FROM n WHERE i < 410)
+            \\INSERT INTO note SELECT i, 'name ' || i, hex(zeroblob(100)) FROM n
+            ,
+            .page_type = 13,
+        },
+        // The root of the table, so nothing leads to the newest leaves.
+        .{
+            .create = "CREATE TABLE note (a TEXT, id INTEGER, body TEXT, PRIMARY KEY (a, id)) WITHOUT ROWID",
+            .first =
+            \\WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 600)
+            \\INSERT INTO note SELECT 'a', i, hex(zeroblob(150)) FROM n
+            ,
+            .second =
+            \\WITH RECURSIVE n(i) AS (SELECT 601 UNION ALL SELECT i + 1 FROM n WHERE i < 700)
+            \\INSERT INTO note SELECT 'a', i, hex(zeroblob(150)) FROM n
+            ,
+            .page_type = 2,
+        },
+    }) |case| {
+        const path = try files.makePlain(case.create);
+        {
+            const db: Database = try .open(path, .{}, null);
+            defer db.close();
+            try db.exec(case.first, null);
+        }
+        const old = try files.read("test.db");
+        defer testing.allocator.free(old);
+        {
+            const db: Database = try .open(path, .{}, null);
+            defer db.close();
+            try db.exec(case.second, null);
+        }
+        const damaged = try files.read("test.db");
+        defer testing.allocator.free(damaged);
+        // The first page holds the header of the file, not only a node.
+        var offset: usize = 4096;
+        while (damaged[offset] != case.page_type or
+            mem.eql(u8, damaged[offset..][0..4096], old[offset..][0..4096])) offset += 4096;
+        @memcpy(damaged[offset..][0..4096], old[offset..][0..4096]);
+        try files.expectRefused(damaged);
+    }
+
+    // What happens to the table while SQLite does not see its index.
+    for ([_]struct { create: []const u8, change: []const u8 }{
+        // One entry too few, and one of a row that is not there.
+        .{ .create = "CREATE INDEX i ON note (a)", .change = "UPDATE note SET a = 5 WHERE id = 2" },
+        .{ .create = "CREATE INDEX i ON note (a)", .change = "DELETE FROM note WHERE id = 2" },
+        // No statement counts the entries of a partial index.
+        .{ .create = "CREATE INDEX i ON note (a) WHERE a > 0", .change = "INSERT INTO note VALUES (3, 3, 3)" },
+        // SQLite stops before it comes to row 500.
+        .{
+            .create = "CREATE INDEX i ON note (a); INSERT INTO note VALUES (500, 500, 1)",
+            .change =
+            \\WITH RECURSIVE n(i) AS (SELECT 3 UNION ALL SELECT i + 1 FROM n WHERE i < 101)
+            \\INSERT INTO note SELECT i, i, i FROM n;
+            \\UPDATE note SET a = 501 WHERE id = 500;
+            ,
+        },
+        // The index is whole, and the table is not.
+        .{
+            .create = "CREATE INDEX i ON note (a)",
+            .change = "PRAGMA ignore_check_constraints = ON; UPDATE note SET b = -1 WHERE id = 2",
+        },
+    }) |case| {
+        var sql: [800]u8 = undefined;
+        _ = try files.makePlain(try mem.printSentinel(&sql,
+            \\CREATE TABLE note (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER CHECK (b > 0));
+            \\{s};
+            \\INSERT INTO note VALUES (1, 1, 1), (2, 2, 2);
+            \\CREATE TABLE kept AS SELECT * FROM sqlite_schema WHERE name = 'i';
+            \\PRAGMA writable_schema = ON;
+            \\DELETE FROM sqlite_schema WHERE name = 'i';
+            \\PRAGMA writable_schema = RESET;
+            \\{s};
+            \\PRAGMA writable_schema = ON;
+            \\INSERT INTO sqlite_schema SELECT * FROM kept;
+            \\DROP TABLE kept;
+        , .{ case.create, case.change }, 0));
+        const damaged = try files.read("test.db");
+        defer testing.allocator.free(damaged);
+        try files.expectRefused(damaged);
+    }
+}
+
 test "encryptFile takes in a transaction that a crash cut off" {
     const gpa = testing.allocator;
     for ([_][:0]const u8{ "DELETE", "WAL" }) |mode| {
@@ -766,10 +943,5 @@ test "encryptFile refuses what it cannot encrypt" {
     const damaged = try files.read("test.db");
     defer testing.allocator.free(damaged);
     damaged[4096] = 0xff;
-    try files.tmp.dir.writeFile(testing.io, .{ .sub_path = "test.db", .data = damaged });
-    try testing.expectError(error.Corrupt, encryptFile(testing.allocator, testing.io, files.path(), &test_key, null));
-    const after = try files.read("test.db");
-    defer testing.allocator.free(after);
-    try testing.expectEqualSlices(u8, damaged, after);
-    try testing.expectEqual(1, try files.count());
+    try files.expectRefused(damaged);
 }
