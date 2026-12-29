@@ -24,6 +24,9 @@ const Disk = struct {
     full: Span = .{},
     /// Which read, counted from here, ends early.
     short_read_at: ?u64 = null,
+    /// Which read at the start of a journal, counted from here, finds the
+    /// write of another process half done.
+    torn_read_at: ?u64 = null,
     /// Whether a file cannot be deleted while it is open, as on Windows.
     keeps_open_files: bool = false,
     /// Text that no write may hold.
@@ -244,6 +247,7 @@ const disk_vfs = struct {
         entry: *Disk.Entry,
         number: u8,
         is_mapped: bool,
+        is_journal: bool,
     };
 
     /// Numbers the open files.
@@ -304,6 +308,7 @@ const disk_vfs = struct {
         opened.entry = entry;
         opened.number = next_number;
         opened.is_mapped = false;
+        opened.is_journal = flags & c.SQLITE_OPEN_MAIN_JOURNAL != 0;
         next_number +%= 1;
         opened.file.pMethods = &methods;
         if (out_flags != null) out_flags.* = flags;
@@ -363,6 +368,12 @@ const disk_vfs = struct {
         }
         @memcpy(buffer[0..n], bytes[start..][0..n]);
         @memset(buffer[n..], 0);
+        if (offset == 0 and fileOf(file).is_journal) if (current_disk.torn_read_at) |*left| {
+            if (left.* == 0) {
+                @memset(buffer[buffer.len / 2 ..], 0);
+                current_disk.torn_read_at = null;
+            } else left.* -= 1;
+        };
         return if (n < buffer.len) c.SQLITE_IOERR_SHORT_READ else c.SQLITE_OK;
     }
 
@@ -1302,6 +1313,34 @@ test "damage: the journal of another database is found" {
     const db = try openOnDisk(true);
     defer db.close();
     try testing.expectEqual(expected, try readAll(db));
+}
+
+test "an encrypted database reads a journal's header again when a write to it was half done" {
+    const gpa = testing.allocator;
+    var prng: std.Random.DefaultPrng = .init(testing.random_seed);
+    var disk: Disk = .{ .gpa = gpa, .random = prng.random() };
+    defer disk.deinit();
+    try disk_vfs.register(&disk);
+    const db = try openOnDisk(true);
+    defer db.close();
+    try db.exec(small_database, null);
+    const expected = try readAll(db);
+    try db.exec("PRAGMA cache_size = 2; BEGIN; UPDATE item SET body = hex(randomblob(900))", null);
+    // One read looks for a journal to roll back, and the next begins to.
+    for (0..2) |at| {
+        var crashed: Disk = .{ .gpa = gpa, .random = disk.random, .torn_read_at = at };
+        defer crashed.deinit();
+        try disk_vfs.register(&crashed);
+        defer disk_vfs.register(&disk) catch unreachable;
+        for ([_][]const u8{ "test.db", "test.db-journal" }) |name| {
+            try crashed.putFile(name, disk.files.get(name).?.current.items);
+        }
+        const other = try openOnDisk(true);
+        defer other.close();
+        try testing.expectEqual(expected, try readAll(other));
+        try testing.expectEqual(null, crashed.torn_read_at);
+        try testing.expectEqual(0, crashed.complaints);
+    }
 }
 
 test "damage: a read that ends early is an error" {

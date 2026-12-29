@@ -679,7 +679,8 @@ const Main = struct {
 
     /// How often a page is read before it counts as damaged. A connection
     /// that reads page 1 before it finds the write-ahead log may meet a
-    /// checkpoint halfway through a page.
+    /// checkpoint halfway through a page. The header of a rollback journal
+    /// is read as often.
     const max_attempts = 3;
 
     fn readPage(main: *Main, page: []u8, number: u64) c_int {
@@ -1283,31 +1284,37 @@ const Journal = struct {
     /// Reads the magic number of the header at `offset` as SQLite would have
     /// written it, and checks the header.
     fn readMagic(journal: *Journal, magic: *[8]u8, offset: u64) c_int {
-        const code = journal.base.read(magic, offset);
-        if (code != c.SQLITE_OK) return code;
-        if (mem.eql(u8, magic, &plain_magic_number)) return refuse("the rollback journal is not encrypted");
-        const is_sealed = mem.eql(u8, magic, &sealed_magic_number);
-        if (journal.written_header) |last| if (offset > last) {
-            // Left by an earlier transaction in a file that SQLite keeps, and
-            // perhaps by an earlier database. SQLite clears it.
-            if (is_sealed) magic.* = plain_magic_number;
-            return c.SQLITE_OK;
-        };
+        for (0..Main.max_attempts) |attempt| {
+            if (attempt > 1) _ = c.sqlite3_sleep(1);
+            // SQLite looks for a journal to roll back while another connection
+            // may write one, so all of the header comes from one read.
+            var header: [sealed_len]u8 = undefined;
+            const code = journal.base.read(&header, offset);
+            if (code != c.SQLITE_OK and code != c.SQLITE_IOERR_SHORT_READ) return code;
+            magic.* = header[0..8].*;
+            if (mem.eql(u8, magic, &plain_magic_number)) return refuse("the rollback journal is not encrypted");
+            const is_sealed = mem.eql(u8, magic, &sealed_magic_number);
+            if (journal.written_header) |last| if (offset > last) {
+                // Left by an earlier transaction in a file that SQLite keeps,
+                // and perhaps by an earlier database. SQLite clears it.
+                if (!is_sealed) return code;
+                magic.* = plain_magic_number;
+                return c.SQLITE_OK;
+            };
+            if (code != c.SQLITE_OK) return code;
 
-        var header: [sealed_len]u8 = undefined;
-        const header_code = journal.base.read(&header, offset);
-        if (header_code != c.SQLITE_OK) return if (is_sealed) header_code else c.SQLITE_OK;
-        // SQLite would take a damaged magic number for the end of the
-        // journal, and leave a transaction half undone.
-        header[0..8].* = sealed_magic_number;
-        const is_authentic = journal.isAuthentic(&header, offset);
-        if (is_sealed != is_authentic) return reportDamage("the rollback journal is damaged at %llu", offset);
-        if (is_sealed) {
-            journal.is_synced = header[fields_len] == 1;
-            journal.read_header = offset;
-            magic.* = plain_magic_number;
+            // SQLite would take a damaged magic number for the end of the
+            // journal, and leave a transaction half undone.
+            header[0..8].* = sealed_magic_number;
+            if (is_sealed != journal.isAuthentic(&header, offset)) continue;
+            if (is_sealed) {
+                journal.is_synced = header[fields_len] == 1;
+                journal.read_header = offset;
+                magic.* = plain_magic_number;
+            }
+            return c.SQLITE_OK;
         }
-        return c.SQLITE_OK;
+        return reportDamage("the rollback journal is damaged at %llu", offset);
     }
 
     /// Reads the header at `offset` as it is in the file.
