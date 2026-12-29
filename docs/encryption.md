@@ -99,9 +99,8 @@ whole, are these:
 
 `encryptFile` turns a plain database into an encrypted one:
 
-1. It locks the database for itself and moves the write-ahead log into it.
-   It fails with `error.Busy` when another connection has the database open
-   in WAL mode, or is in a transaction.
+1. It locks the database for itself. It fails with `error.Busy` when another
+   connection has the database open in WAL mode, or is in a transaction.
 2. It runs `PRAGMA integrity_check` and stops with `error.Corrupt` when the
    database is damaged. One kind of damage passes: an index that lacks rows
    which its table has.
@@ -112,12 +111,29 @@ whole, are these:
    index as it is, so a copy with a complaint gets `REINDEX`. Complaints that
    are left, as about a `UNIQUE` index over two equal rows, have to be the
    same in the plain database.
-5. It syncs the copy, deletes what is left of the old log and journal,
+5. It syncs the copy.
+6. It moves the write-ahead log of the plain database into its file and takes
+   the file out of WAL mode, deletes what is left of the old log and journal,
    renames the copy over the database, and syncs the directory.
 
 The plain database is whole until the rename and the encrypted one is whole
 after it. When the process dies in between, the next call deletes the
 unfinished copy and starts again. The disk needs room for both files.
+
+Up to step 6 `encryptFile` only reads the plain database. When it fails there,
+each of its files is byte for byte as it was, and the copy is gone:
+
+| What stops it | Error |
+| --- | --- |
+| The database is damaged, or the disk cannot read a part of it | `error.Corrupt` |
+| The disk is full | `error.NoSpaceLeft` |
+| The disk fails to write or sync the copy, or a disk quota is reached | `error.InputOutput` |
+| The file or its directory may not be written | `error.ReadOnly`, `error.AccessDenied` or `error.CannotOpen` |
+
+There are two exceptions. A rollback journal that a crash left is rolled back
+first, as by every program that opens the database. And a failure in step 6
+leaves the plain database whole, but with the log moved into it and a few
+bytes of its header changed.
 
 Close every other connection first. One that keeps a rollback journal and is
 in no transaction holds no lock, so SQLite cannot tell that it is there. It

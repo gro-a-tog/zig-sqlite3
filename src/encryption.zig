@@ -72,17 +72,67 @@ fn explain(diagnostics: ?*Diagnostics, err: OpenError, message: [:0]const u8) Op
 /// Whether the main file of a connection that `Database.open` opened is an
 /// encrypted database. Its statements fail with `error.NotADatabase` then.
 pub fn isEncrypted(db: Database) sqlite.Error!bool {
-    // Another descriptor for the file would drop the locks of this process
-    // when it closes, so this reads through the connection's own.
-    var pointer: ?*c.sqlite3_file = null;
-    try result.check(c.sqlite3_file_control(db.handle, "main", c.SQLITE_FCNTL_FILE_POINTER, @ptrCast(&pointer)));
-    const file = pointer orelse return false;
-    // A database in memory has no methods.
-    const methods: *const c.sqlite3_io_methods = file.pMethods orelse return false;
+    const file = try getFile(db, c.SQLITE_FCNTL_FILE_POINTER) orelse return false;
     var magic: [vfs.Header.expected_magic.len]u8 = undefined;
-    const code = methods.xRead.?(file, &magic, magic.len, 0);
+    const code = file.pMethods.*.xRead.?(file, &magic, magic.len, 0);
     if (code != c.SQLITE_IOERR_SHORT_READ) try result.check(code);
     return mem.eql(u8, &magic, &vfs.Header.expected_magic);
+}
+
+/// SQLite's own file for the one of the main database that `op` asks for, or
+/// null when it is not open. A second descriptor would drop the locks of this
+/// process when it closes.
+fn getFile(db: Database, op: c_int) sqlite.Error!?*c.sqlite3_file {
+    var file: ?*c.sqlite3_file = null;
+    try result.check(c.sqlite3_file_control(db.handle, "main", op, @ptrCast(&file)));
+    // A database in memory has no methods.
+    return if ((file orelse return null).pMethods == null) null else file;
+}
+
+/// Opens the plain database in the file `filename` and locks it against every
+/// other connection, or returns null when it is encrypted. A caller that only
+/// reads leaves its files as they are, unless a crash left a rollback journal.
+pub fn openPlain(gpa: mem.Allocator, filename: [:0]const u8, diagnostics: ?*Diagnostics) sqlite.Error!?Database {
+    const uri = try fileUriAlloc(gpa, filename, "");
+    defer gpa.free(uri);
+    const db: Database = try .open(uri, .{ .flags = .{ .create = false, .uri = true } }, diagnostics);
+    errdefer db.close();
+    if (try isEncrypted(db)) {
+        db.close();
+        return null;
+    }
+    // SQLite reports the lock that it cannot take as a disk that failed.
+    if (db.isReadOnly("main") orelse false) return result.failWith(diagnostics, .read_only, "the file may not be written");
+
+    // The log of a crash holds transactions that are not in the file yet,
+    // and a close would move them there.
+    try setCheckpointOnClose(db, false);
+    try db.exec("PRAGMA temp_store = MEMORY; PRAGMA locking_mode = EXCLUSIVE", diagnostics);
+    const locked = db.exec("BEGIN EXCLUSIVE; COMMIT", diagnostics);
+    // SQLite makes an empty log when there is none, and the checkpoint
+    // deletes it.
+    if (try isLogEmpty(db)) try setCheckpointOnClose(db, true);
+    try locked;
+
+    // Another process may have renamed its own copy over the file while this
+    // one waited for the lock.
+    var has_moved: c_int = 0;
+    try result.check(c.sqlite3_file_control(db.handle, "main", c.SQLITE_FCNTL_HAS_MOVED, &has_moved));
+    if (has_moved != 0) return result.failWith(diagnostics, .busy, "another connection replaced the file");
+    return db;
+}
+
+/// Whether a close moves the write-ahead log into the database and deletes it.
+fn setCheckpointOnClose(db: Database, is_enabled: bool) sqlite.Error!void {
+    const is_disabled: c_int = @intFromBool(!is_enabled);
+    try result.check(c.sqlite3_db_config(db.handle, c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, is_disabled, @as(?*c_int, null)));
+}
+
+fn isLogEmpty(db: Database) sqlite.Error!bool {
+    const file = try getFile(db, c.SQLITE_FCNTL_JOURNAL_POINTER) orelse return true;
+    var size: c.sqlite3_int64 = 0;
+    try result.check(file.pMethods.*.xFileSize.?(file, &size));
+    return size == 0;
 }
 
 /// Why `encryptFile` failed.
@@ -90,8 +140,8 @@ pub const EncryptFileError = OpenError || std.Io.File.OpenError || std.Io.File.S
     std.Io.Dir.DeleteFileError || std.Io.Dir.RenameError;
 
 /// Encrypts the plain database in the file `filename`, and leaves one that
-/// is encrypted as it is. A crash leaves one or the other whole. Close every
-/// other connection first: not each of them makes this fail with `error.Busy`.
+/// is encrypted as it is. A failure or a crash leaves one or the other whole.
+/// Close every other connection first: not each makes this fail with `error.Busy`.
 pub fn encryptFile(
     gpa: mem.Allocator,
     io: std.Io,
@@ -99,22 +149,11 @@ pub fn encryptFile(
     key: []const u8,
     diagnostics: ?*Diagnostics,
 ) EncryptFileError!void {
-    const uri = try fileUriAlloc(gpa, filename, "");
-    defer gpa.free(uri);
-
     // The new file is written beside the old one, checked, and then renamed
-    // over it. Until then the old one stays whole.
-    const source: Database = try .open(uri, .{ .flags = .{ .create = false, .uri = true } }, diagnostics);
+    // over it. Until the new one is on the disk, nothing writes to the old.
+    const source = try openPlain(gpa, filename, diagnostics) orelse return;
     // Closed last, so that no other connection writes to the old file.
     defer source.close();
-    if (try isEncrypted(source)) return;
-
-    try lockWithoutLog(source, diagnostics);
-    // Another process may have renamed its own copy over the file while this
-    // one waited for the lock.
-    var has_moved: c_int = 0;
-    try result.check(c.sqlite3_file_control(source.handle, "main", c.SQLITE_FCNTL_HAS_MOVED, &has_moved));
-    if (has_moved != 0) return result.failWith(diagnostics, .busy, "another connection replaced the file");
     try checkSource(gpa, source, diagnostics);
 
     // The name without symbolic links, since a rename replaces a link.
@@ -149,6 +188,7 @@ pub fn encryptFile(
     try deleteFileIfPresent(cwd, io, copy_journal_path);
 
     // Nothing that belongs to the old file may stand beside the new one.
+    try closeLog(source, diagnostics);
     for ([_][]const u8{ "-wal", "-shm", "-journal" }) |suffix| {
         const name = try mem.concat(gpa, u8, &.{ path, suffix });
         defer gpa.free(name);
@@ -184,21 +224,20 @@ fn isPathChar(char: u8) bool {
     };
 }
 
-/// Locks the plain database for this connection and moves its write-ahead
-/// log into it.
-fn lockWithoutLog(source: Database, diagnostics: ?*Diagnostics) sqlite.Error!void {
-    try source.exec("PRAGMA temp_store = MEMORY; PRAGMA locking_mode = EXCLUSIVE", diagnostics);
+/// Moves the write-ahead log of `source` into its file and ends its WAL mode.
+/// Another connection to the file would else make a log of the same name,
+/// which the encrypted database would take for its own.
+fn closeLog(source: Database, diagnostics: ?*Diagnostics) sqlite.Error!void {
     const statement = try source.prepare("PRAGMA journal_mode = DELETE", .{}, diagnostics);
     defer statement.finalize();
     _ = try statement.step(diagnostics);
-    // SQLite answers with the mode it has. It keeps the log while another
-    // connection uses it.
+    // SQLite answers with the mode it has.
     const mode = try statement.getColumnText(0) orelse "";
     if (!mem.eql(u8, mode, "delete")) return result.failWith(diagnostics, .busy, "another connection has the database open");
     _ = try statement.step(diagnostics);
     // With a journal on disk, the connection would delete the file of that
     // name when it closes, which may be another connection's by then.
-    try source.exec("BEGIN EXCLUSIVE; COMMIT; PRAGMA journal_mode = MEMORY", diagnostics);
+    try source.exec("PRAGMA journal_mode = MEMORY", diagnostics);
 }
 
 /// Fails with `error.Corrupt` unless `source` is whole, or all that is wrong
@@ -410,6 +449,12 @@ const TestFiles = struct {
         return files.tmp.dir.readFileAlloc(testing.io, name, testing.allocator, .unlimited);
     }
 
+    /// Writes the files of a database that was in use when a crash came.
+    fn write(files: *TestFiles, database: []const u8, log: ?[]const u8) !void {
+        try files.tmp.dir.writeFile(testing.io, .{ .sub_path = "test.db", .data = database });
+        if (log) |bytes| try files.tmp.dir.writeFile(testing.io, .{ .sub_path = "test.db-wal", .data = bytes });
+    }
+
     fn count(files: *TestFiles) !usize {
         var n: usize = 0;
         var entries = files.tmp.dir.iterate();
@@ -430,11 +475,28 @@ const TestFiles = struct {
     /// Expects `encryptFile` to call `damaged` corrupt and to leave it alone.
     fn expectRefused(files: *TestFiles, damaged: []const u8) !void {
         try files.tmp.dir.writeFile(testing.io, .{ .sub_path = "test.db", .data = damaged });
-        try testing.expectError(error.Corrupt, encryptFile(testing.allocator, testing.io, files.path(), &test_key, null));
-        const after = try files.read("test.db");
-        defer testing.allocator.free(after);
-        try testing.expectEqualSlices(u8, damaged, after);
-        try testing.expectEqual(1, try files.count());
+        try files.expectUntouched(error.Corrupt);
+    }
+
+    /// Expects `encryptFile` to fail with `expected` and to leave the files
+    /// of the database as they were, with none beside them.
+    fn expectUntouched(files: *TestFiles, expected: anyerror) !void {
+        const before = try files.hash();
+        try testing.expectError(expected, encryptFile(testing.allocator, testing.io, files.path(), &test_key, null));
+        try testing.expectEqual(before, try files.hash());
+    }
+
+    /// A number that stands for the names and the bytes of all files.
+    fn hash(files: *TestFiles) !u64 {
+        var sum: u64 = 0;
+        var entries = files.tmp.dir.iterate();
+        while (try entries.next(testing.io)) |entry| {
+            const bytes = try files.read(entry.name);
+            defer testing.allocator.free(bytes);
+            // The directory lists its files in any order.
+            sum +%= std.hash.Wyhash.hash(std.hash.Wyhash.hash(0, entry.name), bytes);
+        }
+        return sum;
     }
 
     fn hasFile(files: *TestFiles, name: []const u8) !bool {
@@ -694,6 +756,26 @@ test encryptFile {
     }
 }
 
+test openPlain {
+    const gpa = testing.allocator;
+    var files: TestFiles = .init();
+    defer files.cleanup();
+    _ = try files.makePlain("PRAGMA journal_mode = WAL; CREATE TABLE note (body TEXT); INSERT INTO note VALUES ('kept')");
+    const before = try files.hash();
+    {
+        const db = (try openPlain(gpa, files.path(), null)).?;
+        defer db.close();
+        try testing.expectEqual(1, try testScalar(db, "SELECT count(*) FROM note WHERE body = 'kept'"));
+        const other: Database = try .open(files.path(), .{}, null);
+        defer other.close();
+        try testing.expectError(error.Busy, other.exec("SELECT * FROM note", null));
+    }
+    try testing.expectEqual(before, try files.hash());
+
+    try encryptFile(gpa, testing.io, files.path(), &test_key, null);
+    try testing.expectEqual(null, try openPlain(gpa, files.path(), null));
+}
+
 test "encryptFile takes a database whose index is damaged" {
     var files: TestFiles = .init();
     defer files.cleanup();
@@ -890,14 +972,23 @@ test "encryptFile waits for no other connection" {
 
 test "encryptFile leaves an idle connection the old file, which it cannot write" {
     // SQLite sees that the file moved, unless the journal is not on disk.
-    for ([_][:0]const u8{ "DELETE", "TRUNCATE", "PERSIST" }) |mode| {
+    for ([_][:0]const u8{ "DELETE", "TRUNCATE", "PERSIST", "WAL" }) |mode| {
         var files: TestFiles = .init();
         defer files.cleanup();
-        const other: Database = try .open(try files.makePlain("CREATE TABLE note (body TEXT); INSERT INTO note VALUES ('kept')"), .{}, null);
+        var sql: [200]u8 = undefined;
+        const path = try files.makePlain(try mem.printSentinel(
+            &sql,
+            "PRAGMA journal_mode = {s}; CREATE TABLE note (body TEXT); INSERT INTO note VALUES ('kept')",
+            .{mode},
+            0,
+        ));
+        const other: Database = try .open(path, .{}, null);
         defer other.close();
-        var pragma: [64]u8 = undefined;
-        try other.exec(try mem.printSentinel(&pragma, "PRAGMA journal_mode = {s}", .{mode}, 0), null);
-        try testing.expectEqual(1, try testScalar(other, "SELECT count(*) FROM note"));
+        // In WAL mode a connection is idle only until its first statement.
+        if (!mem.eql(u8, mode, "WAL")) {
+            try other.exec(try mem.printSentinel(&sql, "PRAGMA journal_mode = {s}", .{mode}, 0), null);
+            try testing.expectEqual(1, try testScalar(other, "SELECT count(*) FROM note"));
+        }
         encryptFile(testing.allocator, testing.io, files.path(), &test_key, null) catch |err| {
             // Windows does not rename over a file that is open.
             if (builtin.os.tag == .windows) continue;
@@ -908,6 +999,132 @@ test "encryptFile leaves an idle connection the old file, which it cannot write"
         const db = try open(testing.io, files.path(), &test_key, .{}, null);
         defer db.close();
         try testing.expectEqual(1, try testScalar(db, "SELECT count(*) FROM note"));
+    }
+}
+
+/// A disk that has room for `remaining` more writes of SQLite.
+const full_disk = struct {
+    var remaining: usize = std.math.maxInt(usize);
+
+    /// SQLite writes with one of them, which depends on the system.
+    const names = [_][:0]const u8{ "pwrite", "pwrite64" };
+
+    fn start() !void {
+        const system = c.sqlite3_vfs_find(null);
+        const set_system_call = system.*.xSetSystemCall orelse return error.SkipZigTest;
+        for (names) |name| _ = set_system_call(system, name, @ptrCast(&pwrite));
+    }
+
+    fn stop() void {
+        const system = c.sqlite3_vfs_find(null);
+        for (names) |name| _ = system.*.xSetSystemCall.?(system, name, null);
+    }
+
+    fn pwrite(file: c_int, bytes: [*]const u8, len: usize, offset: i64) callconv(.c) isize {
+        if (remaining == 0) {
+            std.c._errno().* = @backingInt(std.c.E.NOSPC);
+            return -1;
+        }
+        remaining -= 1;
+        return std.c.pwrite(file, bytes, len, offset);
+    }
+};
+
+test "encryptFile leaves the files as they were when it fails" {
+    const gpa = testing.allocator;
+    for ([_]struct { mode: [:0]const u8, has_log: bool = false }{
+        .{ .mode = "DELETE" },
+        .{ .mode = "WAL" },
+        // The log of a crash holds what the file does not.
+        .{ .mode = "WAL", .has_log = true },
+    }) |case| {
+        var files: TestFiles = .init();
+        defer files.cleanup();
+        // Copies of the files of a connection that is still open are what a
+        // crash leaves.
+        var database: []u8 = &.{};
+        defer gpa.free(database);
+        var log: ?[]u8 = null;
+        defer if (log) |bytes| gpa.free(bytes);
+        {
+            const db: Database = try .open(try files.makePlain(""), .{}, null);
+            defer db.close();
+            var sql: [200]u8 = undefined;
+            try db.exec(try mem.printSentinel(
+                &sql,
+                "PRAGMA journal_mode = {s}; CREATE TABLE note (body TEXT); INSERT INTO note VALUES (hex(zeroblob(9000)))",
+                .{case.mode},
+                0,
+            ), null);
+            _ = try db.checkpointWal(null, .truncate, null);
+            if (case.has_log) {
+                try db.exec("INSERT INTO note VALUES ('in the log')", null);
+                log = try files.read("test.db-wal");
+            }
+            database = try files.read("test.db");
+        }
+
+        // Page 3 belongs to the long text, and starts with the number of the
+        // page after it.
+        const damaged = try gpa.dupe(u8, database);
+        defer gpa.free(damaged);
+        @memset(damaged[2 * 4096 ..][0..4], 0xff);
+        try files.write(damaged, log);
+        try files.expectUntouched(error.Corrupt);
+
+        try files.write(database, log);
+        const before = try files.hash();
+        try full_disk.start();
+        defer full_disk.stop();
+        var failures: usize = 0;
+        var late_failures: usize = 0;
+        for (0..1000) |n| {
+            full_disk.remaining = n;
+            const err = if (encryptFile(gpa, testing.io, files.path(), &test_key, null)) |_| break else |err| err;
+            full_disk.remaining = std.math.maxInt(usize);
+            try testing.expectEqual(error.NoSpaceLeft, err);
+            failures += 1;
+            if (late_failures == 0 and try files.hash() == before) continue;
+            // The copy was whole on the disk, so the log moved into the file.
+            late_failures += 1;
+            try testing.expect(!try files.hasFile("test.db-encrypting"));
+            {
+                const db: Database = try .open(files.path(), .{ .flags = .{ .create = false } }, null);
+                defer db.close();
+                try testing.expect(try isWhole(db, null));
+                try testing.expectEqual(@as(i64, if (case.has_log) 2 else 1), try testScalar(db, "SELECT count(*) FROM note"));
+            }
+            try files.write(database, log);
+        } else return error.TestUnexpectedResult;
+        try testing.expect(failures - late_failures > 8);
+        try testing.expect(late_failures < 8);
+        if (!mem.eql(u8, case.mode, "WAL")) try testing.expectEqual(0, late_failures);
+        try testing.expectEqual(1, try files.count());
+    }
+}
+
+test "encryptFile leaves a file that it may not write" {
+    if (!std.Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = testing.io;
+    for ([_][:0]const u8{ "DELETE", "WAL" }) |mode| {
+        var files: TestFiles = .init();
+        defer files.cleanup();
+        var sql: [100]u8 = undefined;
+        _ = try files.makePlain(try mem.printSentinel(&sql, "PRAGMA journal_mode = {s}; CREATE TABLE note (body TEXT)", .{mode}, 0));
+
+        try files.tmp.dir.setFilePermissions(io, "test.db", .fromMode(0o400), .{});
+        // Nothing stops the superuser.
+        if (files.tmp.dir.openFile(io, "test.db", .{ .mode = .read_write })) |file| {
+            file.close(io);
+            return error.SkipZigTest;
+        } else |_| {}
+        try files.expectUntouched(error.ReadOnly);
+
+        try files.tmp.dir.setFilePermissions(io, "test.db", .fromMode(0o600), .{});
+        try files.tmp.dir.setPermissions(io, .fromMode(0o500));
+        defer files.tmp.dir.setPermissions(io, .fromMode(0o700)) catch {};
+        // SQLite makes a log, and otherwise the copy is the first new file.
+        try files.expectUntouched(if (mem.eql(u8, mode, "WAL")) error.ReadOnly else error.AccessDenied);
     }
 }
 

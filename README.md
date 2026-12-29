@@ -210,8 +210,9 @@ password is no key, because it can be guessed: derive a key from it with
   the writing. The document below lists this and the few other exceptions.
 - `encryptFile` encrypts a plain database in place. A crash at any moment
   leaves a whole database, plain or encrypted. A damaged database is
-  `error.Corrupt` and stays plain. Close every other connection first.
-- `isEncrypted` tells whether the file under a connection from
+  `error.Corrupt` and stays as it was. Close every other connection first.
+- `openPlain` opens a plain database to look at it before that, and writes
+  nothing. `isEncrypted` tells whether the file under a connection from
   `Database.open` is encrypted.
 
 [docs/encryption.md](docs/encryption.md) describes the files and says what
