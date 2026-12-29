@@ -101,9 +101,10 @@ whole, are these:
 
 1. It locks the database for itself. It fails with `error.Busy` when another
    connection has the database open in WAL mode, or is in a transaction.
-2. It runs `PRAGMA integrity_check` and stops with `error.Corrupt` when the
-   database is damaged. One kind of damage passes: an index that lacks rows
-   which its table has.
+2. It reads the file once from start to end, so that the checks find the
+   pages in memory. It runs `PRAGMA integrity_check` and stops with
+   `error.Corrupt` when the database is damaged. One kind of damage passes: an
+   index that lacks rows which its table has.
 3. It creates `<name>-encrypting` with mode 0600 and copies the database
    into it with `VACUUM INTO`.
 4. It opens the copy with the key, checks it in the same way, and compares

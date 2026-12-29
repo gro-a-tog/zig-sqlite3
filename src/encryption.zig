@@ -154,6 +154,7 @@ pub fn encryptFile(
     const source = try openPlain(gpa, filename, diagnostics) orelse return;
     // Closed last, so that no other connection writes to the old file.
     defer source.close();
+    readInOrder(gpa, source);
     try checkSource(gpa, source, diagnostics);
 
     // The name without symbolic links, since a rename replaces a link.
@@ -238,6 +239,21 @@ fn closeLog(source: Database, diagnostics: ?*Diagnostics) sqlite.Error!void {
     // With a journal on disk, the connection would delete the file of that
     // name when it closes, which may be another connection's by then.
     try source.exec("PRAGMA journal_mode = MEMORY", diagnostics);
+}
+
+/// Reads the file of `source` from start to end into the memory of the
+/// system. The checks take its pages in the order of the indexes, which a disk
+/// delivers many times slower.
+fn readInOrder(gpa: mem.Allocator, source: Database) void {
+    const file = (getFile(source, c.SQLITE_FCNTL_FILE_POINTER) catch return) orelse return;
+    const buffer = gpa.alloc(u8, 1 << 20) catch return;
+    defer gpa.free(buffer);
+    var offset: i64 = 0;
+    // The end of the file is a short read. What cannot be read is for
+    // `checkSource` to report.
+    while (file.pMethods.*.xRead.?(file, buffer.ptr, @intCast(buffer.len), offset) == c.SQLITE_OK) {
+        offset += @intCast(buffer.len);
+    }
 }
 
 /// Fails with `error.Corrupt` unless `source` is whole, or all that is wrong
