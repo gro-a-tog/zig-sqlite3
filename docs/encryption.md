@@ -22,14 +22,16 @@ SQLite writes other files for temporary tables, large sorts, `VACUUM` and
 savepoints. An encrypted connection sets `PRAGMA temp_store = MEMORY`, which
 keeps all of that in memory, and the VFS refuses to open any such file.
 
-The shared memory of the write-ahead log, `-shm`, holds page numbers and
-checksums of the encrypted log, and no content.
+The shared memory of the write-ahead log, `-shm`, is not encrypted. It holds
+no content, but the numbers of the pages in the log, and SQLite's checksum of
+their plain content. Someone who guesses all of that content can check the
+guess with it. SQLite deletes the file when the last connection closes.
 
 ## What it protects against, and what it does not
 
 Someone who gets the files, and not the key, cannot read them. If they
 change, move or swap bytes, SQLite reports `error.InputOutput` with the code
-`io_error_data` when it reads the place, and never returns wrong data.
+`io_error_data` when it reads the place, and returns nothing from there.
 
 These limits remain:
 
@@ -39,9 +41,18 @@ These limits remain:
   an older copy of the database, of its log or journal, or of one page of the
   database. The newer data is lost then, and nothing reports it when a whole
   file was put back.
-- **The end of a log can be cut off.** After a crash SQLite reads the log up
-  to the first frame that is not whole. A changed byte there ends the log,
-  as it does in SQLite, so the transactions after it are lost.
+- **After a crash, damage can look like the crash.** SQLite expects that a
+  crash cut off the end of the log or of the journal, and takes the first
+  frame or record that is not whole for that end. A changed byte does the
+  same to an encrypted database as to a plain one:
+  - The log ends at the changed frame, and the transactions after it are
+    lost. When a checkpoint had already copied some of their pages into the
+    database, those pages stay, so the database can hold a part of a
+    transaction.
+  - A rollback ends at the changed record, so rows that were never committed
+    can stay. With `PRAGMA synchronous = FULL`, SQLite's default, the record
+    is known to have been whole, and an encrypted database reports the damage
+    instead.
 - **Sizes and times are visible.** The files show how many pages there are,
   which pages a transaction changed, the page size and the format version.
 - **Memory is not protected.** The pages in SQLite's cache and the keys are

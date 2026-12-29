@@ -1173,6 +1173,100 @@ test "damage: a rollback checks each byte of a journal's headers" {
     }
 }
 
+/// Reads a number from a copy of the files as a crash leaves them, with one
+/// byte of the file `name` changed. Returns null when SQLite finds that.
+fn readAfterCrash(disk: *Disk, is_encrypted: bool, name: []const u8, offset: usize, sql: []const u8) !?i64 {
+    var crashed: Disk = .{ .gpa = disk.gpa, .random = disk.random };
+    defer crashed.deinit();
+    try disk_vfs.register(&crashed);
+    defer disk_vfs.register(disk) catch unreachable;
+    for ([_][]const u8{ "test.db", name }) |file| try crashed.putFile(file, disk.files.get(file).?.current.items);
+    crashed.files.get(name).?.current.items[offset] ^= 0x10;
+    const db = try openOnDisk(is_encrypted);
+    defer db.close();
+    return readInt(db, sql) catch |err| switch (err) {
+        error.InputOutput => null,
+        else => return err,
+    };
+}
+
+test "damage: after a crash a changed byte does what it does without encryption, or is found" {
+    const gpa = testing.allocator;
+    var prng: std.Random.DefaultPrng = .init(testing.random_seed);
+    const modes = [_][:0]const u8{ "FULL", "NORMAL", "OFF" };
+    // The records before SQLite first writes its small cache out.
+    const records = [_]usize{ 0, 1, 2 };
+    // What a plain and an encrypted database hold afterwards.
+    var from_log: [2][4]?i64 = undefined;
+    var from_journal: [2][modes.len][records.len]?i64 = undefined;
+    for ([_]bool{ false, true }, &from_log, &from_journal) |is_encrypted, *log_results, *journal_results| {
+        var disk: Disk = .{ .gpa = gpa, .random = prng.random() };
+        defer disk.deinit();
+        try disk_vfs.register(&disk);
+        const db = try openOnDisk(is_encrypted);
+        defer db.close();
+        try db.exec(
+            \\PRAGMA page_size = 1024;
+            \\PRAGMA journal_mode = WAL;
+            \\PRAGMA wal_autocheckpoint = 0;
+            \\CREATE TABLE a (n INTEGER);
+            \\CREATE TABLE b (n INTEGER);
+            \\CREATE TABLE d (n INTEGER);
+            \\INSERT INTO a VALUES (100);
+            \\INSERT INTO b VALUES (0);
+            \\INSERT INTO d VALUES (0);
+            \\PRAGMA wal_checkpoint(TRUNCATE);
+            \\BEGIN;
+            \\UPDATE a SET n = 90;
+            \\UPDATE b SET n = 10;
+            \\COMMIT;
+            \\BEGIN;
+            \\UPDATE a SET n = 50;
+            \\UPDATE d SET n = 40;
+            \\COMMIT;
+            \\PRAGMA wal_checkpoint(PASSIVE);
+        , null);
+        for (log_results, 0..) |*found, frame| {
+            const offset = 32 + frame * (24 + 1024) + 24 + 500;
+            found.* = try readAfterCrash(&disk, is_encrypted, "test.db-wal", offset, "SELECT (SELECT n FROM a) + (SELECT n FROM b) + (SELECT n FROM d)");
+        }
+
+        try db.exec(
+            \\PRAGMA journal_mode = DELETE;
+            \\CREATE TABLE item (id INTEGER PRIMARY KEY, body TEXT);
+            \\WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 60)
+            \\INSERT INTO item SELECT i, 'old' || hex(zeroblob(200)) FROM n;
+            \\PRAGMA cache_size = 12;
+        , null);
+        for (modes, journal_results) |mode, *results| {
+            var pragma: [64]u8 = undefined;
+            try db.exec(try mem.printSentinel(&pragma, "PRAGMA synchronous = {s}", .{mode}, 0), null);
+            try db.exec("BEGIN; UPDATE item SET body = 'new' || substr(body, 4)", null);
+            for (records, results) |record, *found| {
+                // One of the bytes that SQLite's checksum of a record covers.
+                const offset = 512 + record * (1024 + 8) + 4 + 424;
+                found.* = try readAfterCrash(&disk, is_encrypted, "test.db-journal", offset, "SELECT count(*) FROM item WHERE body LIKE 'new%'");
+            }
+            try db.exec("ROLLBACK", null);
+        }
+    }
+
+    // Every transaction left a sum of 100. The log ends at the changed frame,
+    // and the pages that a checkpoint had copied from later frames stay.
+    try testing.expectEqualSlices(?i64, &from_log[0], &from_log[1]);
+    try testing.expect(mem.findScalar(?i64, &from_log[1], 140) != null);
+    // The rollback ends at the changed record. An encrypted database reports
+    // it when the record was synced before SQLite counted it.
+    for (from_journal[0], from_journal[1], modes) |plain, encrypted, mode| {
+        if (mem.eql(u8, mode, "FULL")) {
+            try testing.expectEqualSlices(?i64, &@as([records.len]?i64, @splat(null)), &encrypted);
+        } else {
+            try testing.expectEqualSlices(?i64, &plain, &encrypted);
+        }
+        try testing.expect(plain[0].? > 0);
+    }
+}
+
 test "damage: the journal of another database is found" {
     const gpa = testing.allocator;
     var prng: std.Random.DefaultPrng = .init(testing.random_seed);
