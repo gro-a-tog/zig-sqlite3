@@ -43,16 +43,19 @@ These limits remain:
   file was put back.
 - **After a crash, damage can look like the crash.** SQLite expects that a
   crash cut off the end of the log or of the journal, and takes the first
-  frame or record that is not whole for that end. A changed byte does the
-  same to an encrypted database as to a plain one:
-  - The log ends at the changed frame, and the transactions after it are
-    lost. When a checkpoint had already copied some of their pages into the
-    database, those pages stay, so the database can hold a part of a
-    transaction.
-  - A rollback ends at the changed record, so rows that were never committed
-    can stay. With `PRAGMA synchronous = FULL`, SQLite's default, the record
-    is known to have been whole, and an encrypted database reports the damage
-    instead.
+  frame or record that is not whole for that end. After a crash, a changed
+  byte or a file that was cut short has this effect:
+  - The log ends at the damaged frame, as in a plain database, and the
+    transactions after it are lost. When a checkpoint had already copied some
+    of their pages into the database, those pages stay, so the database can
+    hold a part of a transaction.
+  - A rollback reports a damaged record when it is known to have been whole.
+    SQLite's default, `PRAGMA synchronous = FULL`, syncs the records before
+    it counts them, so that is every record it counted.
+  - With `NORMAL` and `OFF` the rollback ends at the damaged record, and rows
+    that were never committed stay. This is worse than in a plain database:
+    SQLite's checksum of a record covers one byte in 200, so it mostly puts
+    the page back with the wrong byte in it and goes on.
 - **Sizes and times are visible.** The files show how many pages there are,
   which pages a transaction changed, the page size and the format version.
 - **Memory is not protected.** The pages in SQLite's cache and the keys are
@@ -264,9 +267,9 @@ A record has the page number in the clear and then the page and SQLite's
 checksum, encrypted, with a nonce and a tag in the 48 reserved bytes. It has
 the size that SQLite gives it.
 
-A record that does not open is damage when it was synced, or when the
-connection wrote it itself. Otherwise it is where a power failure cut the
-journal off, before SQLite changed the database.
+A record that does not open, or that the file ends in, is damage when it was
+synced, or when the connection wrote it itself. Otherwise it is where a power
+failure cut the journal off, before SQLite changed the database.
 
 ## Damage and SQLite's cache
 

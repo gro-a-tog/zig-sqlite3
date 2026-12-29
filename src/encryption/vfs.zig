@@ -1238,7 +1238,19 @@ const Journal = struct {
         };
         // The number of a page, or the end of the file, where the name of a
         // super-journal would be.
-        return journal.base.read(buffer, offset);
+        const code = journal.base.read(buffer, offset);
+        return if (code == c.SQLITE_IOERR_SHORT_READ) journal.explainRecord(offset) else code;
+    }
+
+    /// The code for a record at `offset` that is cut short or does not open.
+    fn explainRecord(journal: *const Journal, offset: u64) c_int {
+        // SQLite reads on to the end of the file, past the records of its own
+        // transaction, where those of an earlier one may be.
+        const is_needed = if (journal.end != 0) offset < journal.end else journal.is_synced;
+        // SQLite takes the end of the file for the place where a crash cut the
+        // journal short, and ends the rollback there without an error.
+        if (!is_needed) return c.SQLITE_IOERR_SHORT_READ;
+        return reportDamage("the rollback journal is damaged at %llu", offset);
     }
 
     fn forgetTransaction(journal: *Journal) void {
@@ -1258,6 +1270,7 @@ const Journal = struct {
         const main = journal.main;
         const record = journal.buffer.get(page.len + 8) catch return c.SQLITE_NOMEM;
         const code = journal.base.read(record, offset);
+        if (code == c.SQLITE_IOERR_SHORT_READ) return journal.explainRecord(offset);
         if (code != c.SQLITE_OK) return code;
         const message_end = record.len - Cipher.overhead;
         const is_open = main.header != null and
@@ -1267,13 +1280,7 @@ const Journal = struct {
                 &associate(.record, offset, record[0..4]),
                 &main.keys.page,
             )) |_| true else |_| false;
-        if (!is_open) {
-            // SQLite reads on to the end of the file, past the records of its
-            // own transaction, where those of an earlier one may be.
-            const is_needed = if (journal.end != 0) offset < journal.end else journal.is_synced;
-            if (!is_needed) return c.SQLITE_IOERR_SHORT_READ;
-            return reportDamage("the rollback journal is damaged at %llu", offset);
-        }
+        if (!is_open) return journal.explainRecord(offset);
         const used = page.len - reserved_bytes;
         @memcpy(page[0..used], record[4..][0..used]);
         @memset(page[used..], 0);

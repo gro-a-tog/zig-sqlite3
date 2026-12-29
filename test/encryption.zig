@@ -1184,15 +1184,26 @@ test "damage: a rollback checks each byte of a journal's headers" {
     }
 }
 
-/// Reads a number from a copy of the files as a crash leaves them, with one
-/// byte of the file `name` changed. Returns null when SQLite finds that.
-fn readAfterCrash(disk: *Disk, is_encrypted: bool, name: []const u8, offset: usize, sql: []const u8) !?i64 {
+const Damage = union(enum) {
+    /// The offset of a changed byte.
+    byte: usize,
+    /// The size of a file that was cut short.
+    size: usize,
+};
+
+/// Reads a number from a copy of the files as a crash leaves them, with
+/// `damage` in the file `name`. Returns null when SQLite finds that.
+fn readAfterCrash(disk: *Disk, is_encrypted: bool, name: []const u8, damage: Damage, sql: []const u8) !?i64 {
     var crashed: Disk = .{ .gpa = disk.gpa, .random = disk.random };
     defer crashed.deinit();
     try disk_vfs.register(&crashed);
     defer disk_vfs.register(disk) catch unreachable;
     for ([_][]const u8{ "test.db", name }) |file| try crashed.putFile(file, disk.files.get(file).?.current.items);
-    crashed.files.get(name).?.current.items[offset] ^= 0x10;
+    const current = &crashed.files.get(name).?.current;
+    switch (damage) {
+        .byte => |offset| current.items[offset] ^= 0x10,
+        .size => |size| current.shrinkRetainingCapacity(size),
+    }
     const db = try openOnDisk(is_encrypted);
     defer db.close();
     return readInt(db, sql) catch |err| switch (err) {
@@ -1201,15 +1212,26 @@ fn readAfterCrash(disk: *Disk, is_encrypted: bool, name: []const u8, offset: usi
     };
 }
 
-test "damage: after a crash a changed byte does what it does without encryption, or is found" {
+test "damage: after a crash a damaged log or journal ends at the damage, or is reported" {
     const gpa = testing.allocator;
     var prng: std.Random.DefaultPrng = .init(testing.random_seed);
     const modes = [_][:0]const u8{ "FULL", "NORMAL", "OFF" };
-    // The records before SQLite first writes its small cache out.
-    const records = [_]usize{ 0, 1, 2 };
+    // The records before SQLite first writes its small cache out, each a
+    // number, a page and a checksum.
+    const record_count = 3;
+    const record_len = 4 + 1024 + 4;
+    const damages = [_]Damage{
+        // SQLite's checksum of a record covers every 200th byte of the page.
+        .{ .byte = 4 + 424 },
+        .{ .byte = 4 + 425 },
+        .{ .byte = prng.random().uintLessThan(usize, record_len) },
+        .{ .size = 0 },
+        .{ .size = 2 },
+        .{ .size = 4 + 500 },
+    };
     // What a plain and an encrypted database hold afterwards.
     var from_log: [2][4]?i64 = undefined;
-    var from_journal: [2][modes.len][records.len]?i64 = undefined;
+    var from_journal: [2][modes.len][damages.len][record_count]?i64 = undefined;
     for ([_]bool{ false, true }, &from_log, &from_journal) |is_encrypted, *log_results, *journal_results| {
         var disk: Disk = .{ .gpa = gpa, .random = prng.random() };
         defer disk.deinit();
@@ -1239,7 +1261,7 @@ test "damage: after a crash a changed byte does what it does without encryption,
         , null);
         for (log_results, 0..) |*found, frame| {
             const offset = 32 + frame * (24 + 1024) + 24 + 500;
-            found.* = try readAfterCrash(&disk, is_encrypted, "test.db-wal", offset, "SELECT (SELECT n FROM a) + (SELECT n FROM b) + (SELECT n FROM d)");
+            found.* = try readAfterCrash(&disk, is_encrypted, "test.db-wal", .{ .byte = offset }, "SELECT (SELECT n FROM a) + (SELECT n FROM b) + (SELECT n FROM d)");
         }
 
         try db.exec(
@@ -1253,11 +1275,13 @@ test "damage: after a crash a changed byte does what it does without encryption,
             var pragma: [64]u8 = undefined;
             try db.exec(try mem.printSentinel(&pragma, "PRAGMA synchronous = {s}", .{mode}, 0), null);
             try db.exec("BEGIN; UPDATE item SET body = 'new' || substr(body, 4)", null);
-            for (records, results) |record, *found| {
-                // One of the bytes that SQLite's checksum of a record covers.
-                const offset = 512 + record * (1024 + 8) + 4 + 424;
-                found.* = try readAfterCrash(&disk, is_encrypted, "test.db-journal", offset, "SELECT count(*) FROM item WHERE body LIKE 'new%'");
-            }
+            for (damages, results) |damage, *of_records| for (of_records, 0..) |*found, i| {
+                const start = 512 + i * record_len;
+                found.* = try readAfterCrash(&disk, is_encrypted, "test.db-journal", switch (damage) {
+                    .byte => |offset| .{ .byte = start + offset },
+                    .size => |size| .{ .size = start + size },
+                }, "SELECT count(*) FROM item WHERE body LIKE 'new%'");
+            };
             try db.exec("ROLLBACK", null);
         }
     }
@@ -1266,15 +1290,19 @@ test "damage: after a crash a changed byte does what it does without encryption,
     // and the pages that a checkpoint had copied from later frames stay.
     try testing.expectEqualSlices(?i64, &from_log[0], &from_log[1]);
     try testing.expect(mem.findScalar(?i64, &from_log[1], 140) != null);
-    // The rollback ends at the changed record. An encrypted database reports
+    // The rollback ends at the damaged record. An encrypted database reports
     // it when the record was synced before SQLite counted it.
     for (from_journal[0], from_journal[1], modes) |plain, encrypted, mode| {
-        if (mem.eql(u8, mode, "FULL")) {
-            try testing.expectEqualSlices(?i64, &@as([records.len]?i64, @splat(null)), &encrypted);
-        } else {
-            try testing.expectEqualSlices(?i64, &plain, &encrypted);
+        const stops = plain[0];
+        try testing.expect(stops[0].? > 0);
+        for (encrypted) |found| {
+            const is_reported = mem.eql(u8, mode, "FULL");
+            try testing.expectEqual(if (is_reported) @as([record_count]?i64, @splat(null)) else stops, found);
         }
-        try testing.expect(plain[0].? > 0);
+        // A plain database does not see most bytes, and puts the page back
+        // with the changed one.
+        try testing.expectEqual(@as([record_count]?i64, @splat(0)), plain[1]);
+        for (plain[3..]) |found| try testing.expectEqual(stops, found);
     }
 }
 

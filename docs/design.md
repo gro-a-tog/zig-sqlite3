@@ -219,8 +219,8 @@ file before you change the code that follows it.
   same trials run on a plain database, which shows that the disk keeps
   SQLite's rules. Other tests change each byte of the three files and expect
   an error. One makes the same damage in a plain database, where SQLite itself
-  cannot tell damage from a crash. A trial that fails prints its seed, and the test runs it again
-  when the test program gets `--seed=<seed>`.
+  cannot tell damage from a crash. A trial that fails prints its seed, and
+  the test runs it again when the test program gets `--seed=<seed>`.
 - **The processes in `test/processes.zig`.** Each is a `test/connection.zig`
   that holds one connection and runs the SQL it is sent. SQLite's locks belong
   to a process, so connections in one process do not show all of what two
