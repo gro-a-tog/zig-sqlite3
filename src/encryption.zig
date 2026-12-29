@@ -90,8 +90,8 @@ pub const EncryptFileError = OpenError || std.Io.File.OpenError || std.Io.File.S
     std.Io.Dir.DeleteFileError || std.Io.Dir.RenameError;
 
 /// Encrypts the plain database in the file `filename`, and leaves one that
-/// is encrypted as it is. A crash leaves one or the other whole. Fails with
-/// `error.Busy` while another connection has the database open.
+/// is encrypted as it is. A crash leaves one or the other whole. Close every
+/// other connection first: not each of them makes this fail with `error.Busy`.
 pub fn encryptFile(
     gpa: mem.Allocator,
     io: std.Io,
@@ -227,15 +227,18 @@ fn writeCopy(
     _ = try statement.step(diagnostics);
 }
 
-/// Fails with `error.Corrupt` unless `copy` is whole and has the schema and
-/// the number of rows of `source`.
+/// Fails with `error.Corrupt` unless `copy` is as whole as `source` and has
+/// its schema and its number of rows.
 fn checkCopy(source: Database, copy: Database, diagnostics: ?*Diagnostics) sqlite.Error!void {
-    {
-        const check = try copy.prepare("PRAGMA integrity_check", .{}, diagnostics);
-        defer check.finalize();
-        const has_row = try check.step(diagnostics);
-        const answer = if (has_row) try check.getColumnText(0) orelse "" else "";
-        if (!mem.eql(u8, answer, "ok")) return result.failWith(diagnostics, .corrupt, "the encrypted copy is damaged");
+    if (!try isWhole(copy, diagnostics)) {
+        // VACUUM takes each index as it is. One that was damaged before is
+        // no reason to leave the database plain, so it is made again.
+        copy.exec("REINDEX", diagnostics) catch |err| switch (err) {
+            // Rows that a UNIQUE index forbids, or a collation of the program.
+            error.ConstraintFailed, error.SqlLogic => {},
+            else => |e| return e,
+        };
+        if (!try isWhole(copy, diagnostics)) try compareRows(source, copy, "PRAGMA integrity_check", diagnostics);
     }
 
     // Each row compares as a whole, since both databases quote it alike.
@@ -245,13 +248,22 @@ fn checkCopy(source: Database, copy: Database, diagnostics: ?*Diagnostics) sqlit
         \\SELECT format('%Q %Q %Q %Q', type, name, tbl_name, sql) FROM sqlite_schema ORDER BY type, name
     , diagnostics);
 
+    // An index of the source may not have all of the rows.
     const tables = try source.prepare(
-        \\SELECT format('SELECT count(*) FROM "%w"', name) FROM sqlite_schema WHERE type = 'table' AND rootpage > 0
+        \\SELECT format('SELECT count(*) FROM "%w" NOT INDEXED', name) FROM sqlite_schema WHERE type = 'table' AND rootpage > 0
     , .{}, diagnostics);
     defer tables.finalize();
     while (try tables.step(diagnostics)) {
         try compareRows(source, copy, try tables.getColumnText(0) orelse "", diagnostics);
     }
+}
+
+/// Whether SQLite finds nothing wrong with `db`.
+fn isWhole(db: Database, diagnostics: ?*Diagnostics) sqlite.Error!bool {
+    const check = try db.prepare("PRAGMA integrity_check(1)", .{}, diagnostics);
+    defer check.finalize();
+    const has_row = try check.step(diagnostics);
+    return has_row and mem.eql(u8, try check.getColumnText(0) orelse "", "ok");
 }
 
 /// Fails with `error.Corrupt` unless `sql` gives the same first column in
@@ -602,6 +614,44 @@ test encryptFile {
     }
 }
 
+test "encryptFile takes a database whose index is damaged" {
+    var files: TestFiles = .init();
+    defer files.cleanup();
+    for ([_]struct { create: []const u8, second: u8 }{
+        .{ .create = "CREATE INDEX i ON note (a)", .second = 2 },
+        // An index that cannot be made again.
+        .{ .create = "CREATE UNIQUE INDEX i ON note (a)", .second = 1 },
+    }) |case| {
+        var sql: [600]u8 = undefined;
+        // SQLite does not see the index while the second row goes in.
+        const path = try files.makePlain(try mem.printSentinel(&sql,
+            \\CREATE TABLE note (id INTEGER PRIMARY KEY, a INTEGER, body TEXT);
+            \\{s};
+            \\INSERT INTO note VALUES (1, 1, 'first');
+            \\CREATE TABLE kept AS SELECT * FROM sqlite_schema WHERE name = 'i';
+            \\PRAGMA writable_schema = ON;
+            \\DELETE FROM sqlite_schema WHERE name = 'i';
+            \\PRAGMA writable_schema = RESET;
+            \\INSERT INTO note VALUES (2, {d}, 'second');
+            \\PRAGMA writable_schema = ON;
+            \\INSERT INTO sqlite_schema SELECT * FROM kept;
+            \\DROP TABLE kept;
+        , .{ case.create, case.second }, 0));
+        const is_unique = case.second == 1;
+        {
+            const db: Database = try .open(path, .{}, null);
+            defer db.close();
+            try testing.expect(!try isWhole(db, null));
+        }
+        try encryptFile(testing.allocator, testing.io, path, &test_key, null);
+        const db = try open(testing.io, path, &test_key, .{}, null);
+        defer db.close();
+        try testing.expectEqual(!is_unique, try isWhole(db, null));
+        try testing.expectEqual(2, try testScalar(db, "SELECT count(*) FROM note NOT INDEXED"));
+        try testing.expectEqual(1, try testScalar(db, "SELECT count(*) FROM note WHERE id = 2 AND body = 'second'"));
+    }
+}
+
 test "encryptFile takes in a transaction that a crash cut off" {
     const gpa = testing.allocator;
     for ([_][:0]const u8{ "DELETE", "WAL" }) |mode| {
@@ -661,6 +711,29 @@ test "encryptFile waits for no other connection" {
     try testing.expect(!try isEncrypted(other));
 }
 
+test "encryptFile leaves an idle connection the old file, which it cannot write" {
+    // SQLite sees that the file moved, unless the journal is not on disk.
+    for ([_][:0]const u8{ "DELETE", "TRUNCATE", "PERSIST" }) |mode| {
+        var files: TestFiles = .init();
+        defer files.cleanup();
+        const other: Database = try .open(try files.makePlain("CREATE TABLE note (body TEXT); INSERT INTO note VALUES ('kept')"), .{}, null);
+        defer other.close();
+        var pragma: [64]u8 = undefined;
+        try other.exec(try mem.printSentinel(&pragma, "PRAGMA journal_mode = {s}", .{mode}, 0), null);
+        try testing.expectEqual(1, try testScalar(other, "SELECT count(*) FROM note"));
+        encryptFile(testing.allocator, testing.io, files.path(), &test_key, null) catch |err| {
+            // Windows does not rename over a file that is open.
+            if (builtin.os.tag == .windows) continue;
+            return err;
+        };
+        try testing.expectError(error.ReadOnly, other.exec("INSERT INTO note VALUES ('late')", null));
+
+        const db = try open(testing.io, files.path(), &test_key, .{}, null);
+        defer db.close();
+        try testing.expectEqual(1, try testScalar(db, "SELECT count(*) FROM note"));
+    }
+}
+
 test "encryptFile follows a link and takes any name" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var files: TestFiles = .init();
@@ -687,5 +760,16 @@ test "encryptFile refuses what it cannot encrypt" {
     try testing.expectError(error.NotADatabase, encryptFile(testing.allocator, testing.io, files.path(), &test_key, null));
     _ = try files.makePlain("CREATE TABLE note (body TEXT)");
     try testing.expectError(error.Misuse, encryptFile(testing.allocator, testing.io, files.path(), "", null));
+    try testing.expectEqual(1, try files.count());
+
+    // The first byte of page 2 tells what kind of page it is.
+    const damaged = try files.read("test.db");
+    defer testing.allocator.free(damaged);
+    damaged[4096] = 0xff;
+    try files.tmp.dir.writeFile(testing.io, .{ .sub_path = "test.db", .data = damaged });
+    try testing.expectError(error.Corrupt, encryptFile(testing.allocator, testing.io, files.path(), &test_key, null));
+    const after = try files.read("test.db");
+    defer testing.allocator.free(after);
+    try testing.expectEqualSlices(u8, damaged, after);
     try testing.expectEqual(1, try files.count());
 }

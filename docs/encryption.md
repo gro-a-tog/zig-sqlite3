@@ -49,6 +49,9 @@ These limits remain:
 - **Blocks that were free stay on the disk.** `encryptFile` deletes the
   plain files. Their content stays in the free blocks of the disk until
   something overwrites them. On a solid state disk only a trim removes it.
+- **Other names of the file keep the plain text.** `encryptFile` puts a new
+  file in the place of the old one. A hard link to the old file, a backup
+  or a snapshot still has the plain database.
 
 ## What an encrypted connection refuses
 
@@ -70,17 +73,33 @@ These limits remain:
 `encryptFile` turns a plain database into an encrypted one:
 
 1. It locks the database for itself and moves the write-ahead log into it.
-   It fails with `error.Busy` when another connection is open.
+   It fails with `error.Busy` when another connection has the database open
+   in WAL mode, or is in a transaction.
 2. It creates `<name>-encrypting` with mode 0600 and copies the database
    into it with `VACUUM INTO`.
 3. It opens the copy with the key, runs `PRAGMA integrity_check`, and
-   compares the schema and the number of rows of each table.
+   compares the schema and the number of rows of each table. `VACUUM INTO`
+   copies a damaged index as it is, so a copy with a complaint gets
+   `REINDEX`. Complaints that are left have to be the same in the plain
+   database.
 4. It syncs the copy, deletes what is left of the old log and journal,
    renames the copy over the database, and syncs the directory.
 
 The plain database is whole until the rename and the encrypted one is whole
 after it. When the process dies in between, the next call deletes the
 unfinished copy and starts again. The disk needs room for both files.
+
+Close every other connection first. One that keeps a rollback journal and is
+in no transaction holds no lock, so SQLite cannot tell that it is there. It
+goes on with the old file, which has no name any more. Its next write fails
+with `error.ReadOnly` in the journal modes `DELETE`, `TRUNCATE` and `PERSIST`.
+In the modes `MEMORY` and `OFF` SQLite confirms the write, and it is lost.
+
+A database with a damaged table does not convert: `encryptFile` fails with
+`error.Corrupt` and leaves it as it was.
+
+`encryptFile` was not tested on Windows. The rename there should fail while
+another program has the database open.
 
 A program that opens the encrypted file with plain SQLite gets
 `error.NotADatabase` at its first statement and changes nothing.
